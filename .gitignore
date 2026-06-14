@@ -1,0 +1,4 @@
+.build/
+dist/
+assets/AppIcon.iconset/
+.DS_Store
