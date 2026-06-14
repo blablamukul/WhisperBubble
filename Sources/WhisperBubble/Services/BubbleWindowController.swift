@@ -19,6 +19,7 @@ final class BubbleWindowController: BubblePresenting {
     private var cancellables: Set<AnyCancellable> = []
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedFrame: CGRect = .zero
+    private var glassEffectView: NSView?
 
     init(model: WhisperBubbleModel) {
         self.model = model
@@ -34,6 +35,7 @@ final class BubbleWindowController: BubblePresenting {
         lastAppliedSize = size
         lastAppliedFrame = frame
         window.setFrame(frame, display: true)
+        updateGlassCorner(forHeight: size.height)
         window.orderFrontRegardless()
     }
 
@@ -50,13 +52,31 @@ final class BubbleWindowController: BubblePresenting {
 
         let root = BubbleView(model: model)
         let hosting = NSHostingView(rootView: root)
+        let initialSize = currentBubbleSize()
         let window = NSWindow(
-            contentRect: CGRect(origin: .zero, size: currentBubbleSize()),
+            contentRect: CGRect(origin: .zero, size: initialSize),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        window.contentView = hosting
+
+        if #available(macOS 26.0, *) {
+            // Real Liquid Glass for a custom floating panel: NSGlassEffectView is
+            // wired into the window-server backdrop, so it refracts the desktop
+            // behind the bubble instead of falling back to flat frost the way a
+            // SwiftUI .glassEffect does inside a transparent borderless window.
+            let glass = NSGlassEffectView(frame: CGRect(origin: .zero, size: initialSize))
+            glass.autoresizingMask = [.width, .height]
+            hosting.frame = glass.bounds
+            hosting.autoresizingMask = [.width, .height]
+            glass.contentView = hosting
+            glass.cornerRadius = initialSize.height / 2
+            window.contentView = glass
+            self.glassEffectView = glass
+        } else {
+            window.contentView = hosting
+        }
+
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -65,6 +85,12 @@ final class BubbleWindowController: BubblePresenting {
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         self.window = window
         return window
+    }
+
+    private func updateGlassCorner(forHeight height: CGFloat) {
+        if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+            glass.cornerRadius = height / 2
+        }
     }
 
     private func bindModel() {
@@ -144,6 +170,7 @@ final class BubbleWindowController: BubblePresenting {
     private func apply(frame: CGRect, to window: NSWindow, animated: Bool) {
         guard animated else {
             window.setFrame(frame, display: true)
+            updateGlassCorner(forHeight: frame.height)
             return
         }
 
@@ -152,6 +179,7 @@ final class BubbleWindowController: BubblePresenting {
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
             context.allowsImplicitAnimation = true
             window.animator().setFrame(frame, display: true)
+            updateGlassCorner(forHeight: frame.height)
         }
     }
 

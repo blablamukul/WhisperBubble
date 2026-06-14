@@ -2,43 +2,40 @@ import SwiftUI
 
 struct BubbleView: View {
     @ObservedObject var model: WhisperBubbleModel
-    @Namespace private var glassNamespace
 
     var body: some View {
         let targetSubtitle = subtitle
         let previewText = model.transcript.isEmpty ? targetSubtitle : model.previewTranscript
         let metrics = BubbleLayout.metrics(transcript: previewText, mode: model.mode)
 
-        glassContainer {
-            HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
-                SignalGlyph(level: model.level, mode: model.mode)
-                    .frame(width: 28, height: 28)
-                    .padding(.top, metrics.isExpanded ? 2 : 0)
+        HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
+            SignalGlyph(level: model.level, mode: model.mode)
+                .frame(width: 28, height: 28)
+                .padding(.top, metrics.isExpanded ? 2 : 0)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
 
-                    Text(previewText)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(metrics.previewLineLimit)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 0)
+                Text(previewText)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(metrics.previewLineLimit)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, metrics.horizontalPadding)
-            .padding(.vertical, metrics.verticalPadding)
-            .frame(width: metrics.size.width, height: metrics.size.height)
-            .bubbleSurface(namespace: glassNamespace)
-            .animation(.easeInOut(duration: 0.16), value: model.mode)
-            .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
-            .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
+
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+        .frame(width: metrics.size.width, height: metrics.size.height)
+        .bubbleSurface()
+        .animation(.easeInOut(duration: 0.16), value: model.mode)
+        .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
+        .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
     }
 
     private var title: String {
@@ -88,17 +85,6 @@ struct BubbleView: View {
             return "Last insert undone"
         case .failed(let message):
             return message
-        }
-    }
-
-    @ViewBuilder
-    private func glassContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer {
-                content()
-            }
-        } else {
-            content()
         }
     }
 
@@ -265,13 +251,11 @@ private struct LevelBars: View {
 
 private extension View {
     @ViewBuilder
-    func bubbleSurface(namespace: Namespace.ID) -> some View {
+    func bubbleSurface() -> some View {
         if #available(macOS 26.0, *) {
-            self.glassEffect(
-                .regular,
-                in: Capsule(style: .continuous)
-            )
-            .glassEffectID("dictation-bubble", in: namespace)
+            // Glass is supplied at the window level by NSGlassEffectView; the
+            // SwiftUI content stays fully transparent on top of it.
+            self
         } else {
             self.background {
                 Capsule(style: .continuous)
