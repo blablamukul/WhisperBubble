@@ -23,9 +23,21 @@ struct MenuView: View {
                 }
             }
 
+            if !model.setupDismissed {
+                setupChecklist
+                Divider()
+                    .opacity(0.45)
+            }
+
             VStack(spacing: 8) {
                 shortcutEditor
-                transparencyControl
+                modeControl
+                languageControl
+                voiceCommandToggle
+                commandWordControl
+                Divider()
+                    .opacity(0.45)
+                llmControl
                 Divider()
                     .opacity(0.45)
                 healthRow("Proxy", state: model.proxyHealth)
@@ -57,7 +69,7 @@ struct MenuView: View {
             }
         }
         .padding(16)
-        .frame(width: 300)
+        .frame(width: 360)
         .background(.ultraThinMaterial)
         .onAppear {
             model.prepare()
@@ -89,6 +101,98 @@ struct MenuView: View {
         .font(.system(size: 12, design: .rounded))
     }
 
+    private var modeControl: some View {
+        HStack {
+            Text("Mode")
+                .foregroundStyle(.secondary)
+            Spacer()
+            Picker("", selection: Binding(
+                get: { model.dictationMode },
+                set: { model.setDictationMode($0) }
+            )) {
+                ForEach(DictationMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 150)
+        }
+        .font(.system(size: 12, design: .rounded))
+    }
+
+    private var languageControl: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Language")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { model.transcriptionLanguage },
+                    set: { model.setTranscriptionLanguage($0) }
+                )) {
+                    ForEach(TranscriptionLanguage.allCases) { language in
+                        Text(language.label).tag(language)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            if model.transcriptionLanguage == .custom {
+                TextField(
+                    "Language code",
+                    text: Binding(
+                        get: { model.customLanguageCode },
+                        set: { model.setCustomLanguageCode($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+            }
+        }
+        .font(.system(size: 12, design: .rounded))
+    }
+
+    private var voiceCommandToggle: some View {
+        Toggle(
+            isOn: Binding(
+                get: { model.voiceCommandsEnabled },
+                set: { model.setVoiceCommandsEnabled($0) }
+            )
+        ) {
+            HStack {
+                Text("Voice Commands")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(model.voiceCommandsEnabled ? "On" : "Off")
+                    .foregroundStyle(.primary)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .font(.system(size: 12, design: .rounded))
+    }
+
+    private var commandWordControl: some View {
+        HStack(spacing: 8) {
+            Text("Command Word")
+                .foregroundStyle(.secondary)
+            Spacer()
+            TextField(
+                DictationSettingsStore.defaultCommandWord,
+                text: Binding(
+                    get: { model.commandWord },
+                    set: { model.setCommandWord($0) }
+                )
+            )
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+            .frame(width: 150)
+            .disabled(!model.voiceCommandsEnabled)
+        }
+        .font(.system(size: 12, design: .rounded))
+    }
+
     private var launchAtLoginToggle: some View {
         Toggle(
             isOn: Binding(
@@ -110,34 +214,100 @@ struct MenuView: View {
         .font(.system(size: 12, design: .rounded))
     }
 
-    private var transparencyControl: some View {
-        VStack(alignment: .leading, spacing: 7) {
+    private var llmControl: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Glass")
+                Text("LLM")
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(Int(round(model.glassLiquidity * 100)))% liquid")
-                    .foregroundStyle(.primary)
-                    .monospacedDigit()
+                Picker("", selection: Binding(
+                    get: { model.llmSettings.provider },
+                    set: { model.setLLMProvider($0) }
+                )) {
+                    ForEach(LLMProviderKind.allCases) { provider in
+                        Text(provider.label).tag(provider)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
             }
 
-            Slider(
+            modelField(
+                "Azure",
                 value: Binding(
-                    get: { model.glassLiquidity },
-                    set: { model.setGlassLiquidity($0) }
-                ),
-                in: 0...1,
-                step: 0.05
+                    get: { model.llmSettings.azureModelName },
+                    set: { model.setAzureModelName($0) }
+                )
             )
-            .controlSize(.small)
+            modelField(
+                "Gemini",
+                value: Binding(
+                    get: { model.llmSettings.geminiModelName },
+                    set: { model.setGeminiModelName($0) }
+                )
+            )
 
-            HStack {
-                Text("Frosted")
-                Spacer()
-                Text("Pure")
+            HStack(spacing: 8) {
+                healthRow("Test", state: model.llmTestHealth)
+                Button("Test LLM") {
+                    model.testLLM()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(.tertiary)
+        }
+        .font(.system(size: 12, design: .rounded))
+    }
+
+    private var setupChecklist: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Setup")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                Spacer()
+                Button("Done") {
+                    model.dismissSetupChecklist()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            setupRow("Mic", isReady: model.isMicrophoneAuthorized)
+            setupRow("Access", isReady: model.isAccessibilityTrusted)
+            setupRow("Proxy", isReady: {
+                if case .ready = model.proxyHealth { return true }
+                return false
+            }())
+            setupRow("Focus", isReady: {
+                if case .ready = model.focusHealth { return true }
+                return false
+            }())
+            setupRow("Shortcut", isReady: !model.shortcutLabel.isEmpty)
+        }
+    }
+
+    private func modelField(_ title: String, value: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .leading)
+            TextField("Model", text: value)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+        }
+    }
+
+    private func setupRow(_ title: String, isReady: Bool) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: isReady ? "checkmark.circle.fill" : "circle")
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isReady ? .green : .secondary)
+                .frame(width: 14)
+            Text(title)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(isReady ? "Ready" : "Needed")
+                .foregroundStyle(.primary)
         }
         .font(.system(size: 12, design: .rounded))
     }

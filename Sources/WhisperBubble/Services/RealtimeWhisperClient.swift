@@ -6,6 +6,7 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
     var onError: ((String) -> Void)?
 
     private let config: CodexProxyConfig
+    private let languageCode: String?
     private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
     private var task: URLSessionWebSocketTask?
     private let sendQueue = DispatchQueue(label: "WhisperBubble.realtime.send")
@@ -13,8 +14,9 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
     private var openContinuation: CheckedContinuation<Void, Error>?
     private var readyContinuation: CheckedContinuation<Void, Error>?
 
-    init(config: CodexProxyConfig) {
+    init(config: CodexProxyConfig, languageCode: String?) {
         self.config = config
+        self.languageCode = languageCode
     }
 
     func connect() async throws {
@@ -67,6 +69,14 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
     }
 
     private func sendSessionUpdate() {
+        var transcription: [String: Any] = [
+            "model": "gpt-realtime-whisper",
+            "delay": "low"
+        ]
+        if let languageCode, !languageCode.isEmpty {
+            transcription["language"] = languageCode
+        }
+
         let payload: [String: Any] = [
             "type": "session.update",
             "session": [
@@ -77,11 +87,7 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
                             "type": "audio/pcm",
                             "rate": 24000
                         ],
-                        "transcription": [
-                            "model": "gpt-realtime-whisper",
-                            "language": "en",
-                            "delay": "low"
-                        ],
+                        "transcription": transcription,
                         "turn_detection": NSNull()
                     ]
                 ]

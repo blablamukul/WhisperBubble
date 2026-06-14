@@ -54,6 +54,31 @@ The menu includes live checks for the proxy, microphone, Accessibility grant,
 and current focused input target. It also includes a native Launch at Login
 toggle.
 
+## Dictation Modes And Commands
+
+The default mode is automatic: plain speech inserts as raw transcription, while
+spoken intent can trigger rewrite modes for polished prose, bullets, email
+replies, code comments, and selected text rewrites. The menu can still force a
+mode when you want it, but normal use should not require switching modes.
+
+Voice command suffixes are parsed locally. The command word defaults to
+`bubble` and can be changed in the menu:
+
+```text
+hello there bubble              -> insert "hello there"
+hello there enter bubble        -> insert, then press Return
+hello there copy bubble         -> copy only
+hello there scratch that bubble -> copy only and do not insert
+undo last bubble                -> press Command-Z
+make this warmer                -> rewrite selected text when text is selected
+hello there polish bubble       -> polish, then insert
+```
+
+The LLM settings let you choose Azure or Gemini, edit both model names, and run
+a test request. Azure uses the same Codex proxy base as realtime transcription;
+Gemini reads `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or
+`GOOGLE_GENERATIVE_AI_API_KEY` from the app environment.
+
 ## Docs
 
 - [Development](docs/DEVELOPMENT.md)

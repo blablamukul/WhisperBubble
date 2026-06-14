@@ -2,90 +2,43 @@ import SwiftUI
 
 struct BubbleView: View {
     @ObservedObject var model: WhisperBubbleModel
+    @Namespace private var glassNamespace
 
     var body: some View {
+        let targetSubtitle = subtitle
+        let previewText = model.transcript.isEmpty ? targetSubtitle : model.previewTranscript
+        let metrics = BubbleLayout.metrics(transcript: previewText, mode: model.mode)
+
         glassContainer {
-            HStack(spacing: 11) {
+            HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
                 SignalGlyph(level: model.level, mode: model.mode)
                     .frame(width: 28, height: 28)
+                    .padding(.top, metrics.isExpanded ? 2 : 0)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
 
-                    Text(subtitle)
+                    Text(previewText)
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(metrics.previewLineLimit)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 166, alignment: .leading)
+                        .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 15)
-            .frame(width: 252, height: 58)
-            .background {
-                glassBacking
-            }
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(.primary.opacity(edgeOpacity), lineWidth: 0.7)
-            }
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                .white.opacity(highlightOpacity),
-                                .white.opacity(highlightOpacity * 0.18),
-                                .clear
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
-                    .blendMode(.plusLighter)
-            }
-            .whisperGlass()
-            .shadow(color: .black.opacity(0.14), radius: 15, x: 0, y: 8)
+            .padding(.horizontal, metrics.horizontalPadding)
+            .padding(.vertical, metrics.verticalPadding)
+            .frame(width: metrics.size.width, height: metrics.size.height)
+            .bubbleSurface(namespace: glassNamespace)
             .animation(.easeInOut(duration: 0.16), value: model.mode)
-            .animation(.easeInOut(duration: 0.18), value: model.glassLiquidity)
+            .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
+            .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
         }
-    }
-
-    @ViewBuilder
-    private var glassBacking: some View {
-        if #available(macOS 26.0, *) {
-            if frostOpacity > 0.001 {
-                Capsule(style: .continuous)
-                    .fill(.thinMaterial)
-                    .opacity(frostOpacity)
-            } else {
-                Color.clear
-            }
-        } else {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-        }
-    }
-
-    private var glassLiquidity: Double {
-        GlassAppearanceStore.clamp(model.glassLiquidity)
-    }
-
-    private var frostOpacity: Double {
-        pow(1 - glassLiquidity, 1.35) * 0.22
-    }
-
-    private var edgeOpacity: Double {
-        0.04 + pow(1 - glassLiquidity, 1.2) * 0.06
-    }
-
-    private var highlightOpacity: Double {
-        0.16 + pow(1 - glassLiquidity, 1.4) * 0.1
     }
 
     private var title: String {
@@ -100,8 +53,14 @@ struct BubbleView: View {
             "Finishing"
         case .inserted:
             "Inserted"
+        case .copied:
+            "Copied"
+        case .cancelled:
+            "Cancelled"
+        case .undone:
+            "Undone"
         case .failed:
-            "Could not transcribe"
+            "Could not complete"
         }
     }
 
@@ -121,6 +80,12 @@ struct BubbleView: View {
             return "Finalizing transcript"
         case .inserted:
             return "Done"
+        case .copied:
+            return "Ready to paste"
+        case .cancelled:
+            return "Kept on clipboard"
+        case .undone:
+            return "Last insert undone"
         case .failed(let message):
             return message
         }
@@ -136,6 +101,80 @@ struct BubbleView: View {
             content()
         }
     }
+
+}
+
+struct BubbleMetrics: Equatable {
+    let size: CGSize
+    let previewLineLimit: Int
+    let subtitleMaxWidth: CGFloat
+    let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+
+    var isExpanded: Bool {
+        previewLineLimit > 1
+    }
+}
+
+enum BubbleLayout {
+    static func metrics(transcript: String, mode: BubbleMode) -> BubbleMetrics {
+        let preview = previewSizingText(transcript: transcript, mode: mode)
+        let lineLimit = lineLimit(for: preview)
+        let size = size(for: lineLimit)
+        let horizontalPadding: CGFloat = lineLimit > 1 ? 17 : 15
+        let verticalPadding: CGFloat = lineLimit > 1 ? 13 : 0
+
+        return BubbleMetrics(
+            size: size,
+            previewLineLimit: lineLimit,
+            subtitleMaxWidth: size.width - horizontalPadding * 2 - 28 - 11 - 8,
+            horizontalPadding: horizontalPadding,
+            verticalPadding: verticalPadding
+        )
+    }
+
+    private static func previewSizingText(transcript: String, mode: BubbleMode) -> String {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+
+        if case .failed(let message) = mode {
+            return message
+        }
+
+        return ""
+    }
+
+    private static func lineLimit(for text: String) -> Int {
+        let count = text.count
+        guard count > 54 || text.contains("\n") else {
+            return 1
+        }
+
+        if count <= 118 {
+            return 2
+        }
+
+        if count <= 190 {
+            return 3
+        }
+
+        return 4
+    }
+
+    private static func size(for lineLimit: Int) -> CGSize {
+        switch lineLimit {
+        case 1:
+            CGSize(width: 252, height: 58)
+        case 2:
+            CGSize(width: 252, height: 78)
+        case 3:
+            CGSize(width: 252, height: 102)
+        default:
+            CGSize(width: 252, height: 124)
+        }
+    }
 }
 
 private struct SignalGlyph: View {
@@ -144,23 +183,18 @@ private struct SignalGlyph: View {
 
     var body: some View {
         ZStack {
-            glyphBackground
-                .overlay {
-                    Circle()
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.8)
-                }
-                .signalGlass()
+            fallbackGlyphBackground
 
             if mode == .listening {
                 LevelBars(level: level)
                     .frame(width: 14, height: 15)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.scale(scale: 0.96))
             } else {
                 Image(systemName: iconName)
                     .font(.system(size: 12, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(isFailure ? .secondary : .primary)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.scale(scale: 0.96))
             }
         }
         .animation(.easeInOut(duration: 0.14), value: mode)
@@ -168,11 +202,8 @@ private struct SignalGlyph: View {
     }
 
     @ViewBuilder
-    private var glyphBackground: some View {
-        if #available(macOS 26.0, *) {
-            Circle()
-                .fill(Color.clear)
-        } else {
+    private var fallbackGlyphBackground: some View {
+        if #unavailable(macOS 26.0) {
             Circle()
                 .fill(.thinMaterial)
         }
@@ -188,6 +219,12 @@ private struct SignalGlyph: View {
             "text.alignleft"
         case .inserted:
             "checkmark"
+        case .copied:
+            "doc.on.clipboard"
+        case .cancelled:
+            "xmark"
+        case .undone:
+            "arrow.uturn.backward"
         case .failed:
             "exclamationmark"
         case .idle:
@@ -212,13 +249,7 @@ private struct LevelBars: View {
         HStack(alignment: .center, spacing: 2) {
             ForEach(resting.indices, id: \.self) { index in
                 Capsule(style: .continuous)
-                    .fill(.white.opacity(0.88))
-                    .overlay {
-                        Capsule(style: .continuous)
-                            .strokeBorder(.primary.opacity(0.13), lineWidth: 0.45)
-                    }
-                    .shadow(color: .black.opacity(0.14), radius: 0.8, x: 0, y: 0.4)
-                    .shadow(color: .white.opacity(0.22), radius: 1.4, x: 0, y: 0)
+                    .fill(.primary)
                     .frame(width: 2, height: height(for: index))
             }
         }
@@ -234,26 +265,18 @@ private struct LevelBars: View {
 
 private extension View {
     @ViewBuilder
-    func whisperGlass() -> some View {
+    func bubbleSurface(namespace: Namespace.ID) -> some View {
         if #available(macOS 26.0, *) {
             self.glassEffect(
                 .regular,
                 in: Capsule(style: .continuous)
             )
+            .glassEffectID("dictation-bubble", in: namespace)
         } else {
-            self
-        }
-    }
-
-    @ViewBuilder
-    func signalGlass() -> some View {
-        if #available(macOS 26.0, *) {
-            self.glassEffect(
-                .regular,
-                in: Circle()
-            )
-        } else {
-            self
+            self.background {
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial)
+            }
         }
     }
 }

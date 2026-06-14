@@ -47,3 +47,20 @@ Install the app into `/Applications`, then toggle Launch at Login again:
 
 Make sure the focused target is a real input field and Accessibility permission
 is allowed. The menu's Focus row should show `Detected`.
+
+## Rewrite Or Test LLM Fails
+
+For Azure, make sure the Codex proxy is running and that the configured model
+name matches a deployed Azure model. The default rewrite deployment is:
+
+```text
+gpt-5.4-nano
+```
+
+For Gemini, launch the app with one of these environment variables available:
+
+```text
+GEMINI_API_KEY
+GOOGLE_API_KEY
+GOOGLE_GENERATIVE_AI_API_KEY
+```

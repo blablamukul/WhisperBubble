@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -13,16 +15,25 @@ final class BubbleWindowController: BubblePresenting {
     private let model: WhisperBubbleModel
     private var window: NSWindow?
     private var anchorFrame: CGRect?
-    private let bubbleSize = CGSize(width: 252, height: 58)
+    private var attachment: BubbleAttachment = .freeFloating
+    private var cancellables: Set<AnyCancellable> = []
+    private var lastAppliedSize: CGSize = .zero
+    private var lastAppliedFrame: CGRect = .zero
 
     init(model: WhisperBubbleModel) {
         self.model = model
+        bindModel()
     }
 
     func show(near frame: CGRect?, level: Double) {
         anchorFrame = frame
         let window = ensureWindow()
-        window.setFrame(positionFrame(), display: true)
+        let size = currentBubbleSize()
+        attachment = preferredAttachment(for: size)
+        let frame = positionFrame(for: size)
+        lastAppliedSize = size
+        lastAppliedFrame = frame
+        window.setFrame(frame, display: true)
         window.orderFrontRegardless()
     }
 
@@ -40,7 +51,7 @@ final class BubbleWindowController: BubblePresenting {
         let root = BubbleView(model: model)
         let hosting = NSHostingView(rootView: root)
         let window = NSWindow(
-            contentRect: CGRect(origin: .zero, size: bubbleSize),
+            contentRect: CGRect(origin: .zero, size: currentBubbleSize()),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -56,16 +67,50 @@ final class BubbleWindowController: BubblePresenting {
         return window
     }
 
-    private func positionFrame() -> CGRect {
+    private func bindModel() {
+        model.$previewTranscript
+            .combineLatest(model.$mode)
+            .sink { [weak self] _, _ in
+                self?.resizeWindowIfNeeded(animated: true)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func resizeWindowIfNeeded(animated: Bool) {
+        guard let window, window.isVisible else { return }
+        let size = currentBubbleSize()
+        guard abs(size.width - lastAppliedSize.width) > 0.5
+            || abs(size.height - lastAppliedSize.height) > 0.5
+        else {
+            return
+        }
+
+        lastAppliedSize = size
+        let frame = positionFrame(for: size)
+        lastAppliedFrame = frame
+        apply(frame: frame, to: window, animated: animated)
+    }
+
+    private func currentBubbleSize() -> CGSize {
+        BubbleLayout.metrics(transcript: model.previewTranscript, mode: model.mode).size
+    }
+
+    private func positionFrame(for bubbleSize: CGSize) -> CGRect {
         let screen = bestScreen()
         let visible = screen.visibleFrame
 
         let proposedOrigin: CGPoint
         if let anchorFrame {
             let x = anchorFrame.midX - bubbleSize.width / 2
-            let aboveY = anchorFrame.maxY + 10
-            let belowY = anchorFrame.minY - bubbleSize.height - 10
-            let y = aboveY + bubbleSize.height < visible.maxY ? aboveY : belowY
+            let y: CGFloat
+            switch attachment {
+            case .aboveAnchor:
+                y = anchorFrame.maxY + 10
+            case .belowAnchor:
+                y = anchorFrame.minY - bubbleSize.height - 10
+            case .freeFloating:
+                y = lastAppliedFrame == .zero ? anchorFrame.maxY + 10 : lastAppliedFrame.minY
+            }
             proposedOrigin = CGPoint(x: x, y: y)
         } else {
             let mouse = NSEvent.mouseLocation
@@ -80,6 +125,36 @@ final class BubbleWindowController: BubblePresenting {
         return CGRect(origin: CGPoint(x: x, y: y), size: bubbleSize)
     }
 
+    private func preferredAttachment(for bubbleSize: CGSize) -> BubbleAttachment {
+        guard let anchorFrame else {
+            return .freeFloating
+        }
+
+        let visible = bestScreen().visibleFrame
+        let aboveY = anchorFrame.maxY + 10
+        let topInset: CGFloat = 12
+
+        if aboveY + bubbleSize.height <= visible.maxY - topInset {
+            return .aboveAnchor
+        }
+
+        return .belowAnchor
+    }
+
+    private func apply(frame: CGRect, to window: NSWindow, animated: Bool) {
+        guard animated else {
+            window.setFrame(frame, display: true)
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.34
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+            context.allowsImplicitAnimation = true
+            window.animator().setFrame(frame, display: true)
+        }
+    }
+
     private func bestScreen() -> NSScreen {
         if let anchorFrame,
            let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) }) {
@@ -89,4 +164,10 @@ final class BubbleWindowController: BubblePresenting {
         let mouse = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
     }
+}
+
+private enum BubbleAttachment {
+    case aboveAnchor
+    case belowAnchor
+    case freeFloating
 }

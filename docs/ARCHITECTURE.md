@@ -17,6 +17,13 @@ WhisperBubble is intentionally small and native.
   transcription websocket.
 - `Services/AccessibilityBridge.swift` reads the focused element and pastes the
   final transcript.
+- `Models/DictationCommand.swift` parses local command suffixes such as
+  `enter bubble`, `copy bubble`, and `scratch that bubble`, using the
+  configurable command word.
+- `Models/AppDictationProfile.swift` maps common frontmost apps to lightweight
+  rewrite style hints.
+- `Services/LLMService.swift` runs optional rewrite passes through Azure OpenAI
+  or Gemini.
 
 ## Realtime API
 
@@ -39,7 +46,6 @@ The session update uses:
         "format": { "type": "audio/pcm", "rate": 24000 },
         "transcription": {
           "model": "gpt-realtime-whisper",
-          "language": "en",
           "delay": "low"
         },
         "turn_detection": null
@@ -49,11 +55,37 @@ The session update uses:
 }
 ```
 
+When the language setting is automatic, WhisperBubble omits the language hint.
+Manual language choices add the corresponding language code to the transcription
+object.
+
+## Rewrite API
+
+Raw dictation does not call a second model. Automatic mode stays raw unless the
+spoken text or selected-text context implies a rewrite. Rewrite modes call the
+selected LLM provider after transcription completes:
+
+- Azure: `POST {base_url}/chat/completions` with the configured deployment name,
+  defaulting to `gpt-5.4-nano`.
+- Gemini: `POST /v1beta/models/{model}:generateContent`, defaulting to
+  `gemini-3.1-flash-lite`.
+
+Both providers are asked for JSON output matching:
+
+```json
+{
+  "text": "final text to insert"
+}
+```
+
 ## UI Principles
 
 - The bubble remains anchored near the focused input.
+- Longer transcripts expand the bubble vertically from a compact one-line pill
+  into a taller capsule preview, capped at four lines; width stays stable.
 - Voice activity only animates the internal visualizer.
+- Commands and rewrite states reuse the same bubble instead of opening modal UI.
 - The bubble uses native `glassEffect` on macOS 26 and material fallback on
   earlier systems.
-- At 100 percent glass, the custom material backing is removed and only the
-  native glass surface remains.
+- On macOS 26, the bubble surface is only the system glass shape; custom
+  opacity, highlight, stroke, and shadow layers are intentionally avoided.

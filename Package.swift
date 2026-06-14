@@ -21,6 +21,11 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("ServiceManagement")
             ]
+        ),
+        .testTarget(
+            name: "WhisperBubbleTests",
+            dependencies: ["WhisperBubble"],
+            path: "Tests/WhisperBubbleTests"
         )
     ]
 )

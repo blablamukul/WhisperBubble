@@ -1,6 +1,7 @@
 import AppKit
 @preconcurrency import ApplicationServices
 
+@MainActor
 final class AccessibilityBridge {
     var isTrusted: Bool {
         AXIsProcessTrusted()
@@ -56,7 +57,51 @@ final class AccessibilityBridge {
         return isSettable.boolValue
     }
 
-    func insert(_ text: String) {
+    func selectedText() -> String? {
+        guard let element = focusedElement() else { return nil }
+        var selectedValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXSelectedTextAttribute as CFString,
+            &selectedValue
+        ) == .success,
+              let selectedText = selectedValue as? String
+        else {
+            return nil
+        }
+
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : selectedText
+    }
+
+    func selectedTextUsingClipboardFallback() async -> String? {
+        if let selectedText = selectedText() {
+            return selectedText
+        }
+
+        let pasteboard = NSPasteboard.general
+        let snapshot = PasteboardSnapshot.capture(from: pasteboard)
+        pasteboard.clearContents()
+        postCommandC()
+
+        try? await Task.sleep(nanoseconds: 180_000_000)
+
+        let copiedText = pasteboard.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        snapshot.restore(to: pasteboard)
+
+        return copiedText?.isEmpty == false ? copiedText : nil
+    }
+
+    func frontmostAppContext() -> AppContext {
+        let app = NSWorkspace.shared.frontmostApplication
+        return AppContext(
+            name: app?.localizedName,
+            bundleIdentifier: app?.bundleIdentifier
+        )
+    }
+
+    func insert(_ text: String, submit: Bool = false) {
         guard !text.isEmpty else { return }
 
         let pasteboard = NSPasteboard.general
@@ -66,18 +111,50 @@ final class AccessibilityBridge {
         pasteboard.setString(text, forType: .string)
         postCommandV()
 
+        if submit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                Self.postReturn()
+            }
+        }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             snapshot.restore(to: pasteboard)
         }
     }
 
+    func copyToClipboard(_ text: String) {
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func undoLastAction() {
+        postCommandZ()
+    }
+
     private func postCommandV() {
+        Self.postKey(keyCode: 9, flags: .maskCommand)
+    }
+
+    private func postCommandC() {
+        Self.postKey(keyCode: 8, flags: .maskCommand)
+    }
+
+    private func postCommandZ() {
+        Self.postKey(keyCode: 6, flags: .maskCommand)
+    }
+
+    private static func postReturn() {
+        postKey(keyCode: 36, flags: [])
+    }
+
+    private static func postKey(keyCode: CGKeyCode, flags: CGEventFlags) {
         let source = CGEventSource(stateID: .combinedSessionState)
-        let keyCodeV: CGKeyCode = 9
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: false)
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
+        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)
+        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+        keyDown?.flags = flags
+        keyUp?.flags = flags
         keyDown?.post(tap: .cghidEventTap)
         keyUp?.post(tap: .cghidEventTap)
     }
@@ -119,6 +196,11 @@ final class AccessibilityBridge {
         }
         return roleValue as? String
     }
+}
+
+struct AppContext: Equatable {
+    let name: String?
+    let bundleIdentifier: String?
 }
 
 private struct PasteboardSnapshot {
