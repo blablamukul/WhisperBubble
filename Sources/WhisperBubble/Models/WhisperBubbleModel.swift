@@ -1,15 +1,30 @@
 import AppKit
 import Combine
 import Foundation
+import OSLog
+
+private let commandLogger = Logger(
+    subsystem: "com.mukul.WhisperBubble",
+    category: "Commands"
+)
 
 enum BubbleMode: Equatable {
     case idle
     case preparing
     case listening
     case finishing
+    case editing
+    case revising
     case inserted
+    case replaced
+    case advancedField
+    case previousField
+    case cleared
+    case filledForm
     case copied
+    case copiedRevision
     case cancelled
+    case dismissed
     case undone
     case failed(String)
 
@@ -23,11 +38,29 @@ enum BubbleMode: Equatable {
             "Listening"
         case .finishing:
             "Polishing"
+        case .editing:
+            "Review"
+        case .revising:
+            "Revising"
         case .inserted:
             "Inserted"
+        case .replaced:
+            "Replaced"
+        case .advancedField:
+            "Next Field"
+        case .previousField:
+            "Previous Field"
+        case .cleared:
+            "Cleared"
+        case .filledForm:
+            "Filled Form"
         case .copied:
             "Copied"
+        case .copiedRevision:
+            "Copied Revision"
         case .cancelled:
+            "Cancelled"
+        case .dismissed:
             "Cancelled"
         case .undone:
             "Undone"
@@ -50,11 +83,25 @@ enum HealthState: Equatable {
     }
 }
 
+private enum CompletionBehavior {
+    case insertImmediately
+    case editBeforeInsert
+}
+
+private struct LastInsertionRecord: Equatable {
+    let text: String
+    let action: DictationAction
+    let appContext: AppContext?
+    let focusedFrame: CGRect?
+    let createdAt: Date
+}
+
 @MainActor
 final class WhisperBubbleModel: ObservableObject {
     @Published var mode: BubbleMode = .idle
     @Published var transcript: String = ""
     @Published private(set) var previewTranscript: String = ""
+    @Published var editableTranscript: String = ""
     @Published var level: Double = 0
     @Published var shortcut: HotKeyShortcut = HotKeyShortcutStore.load()
     @Published var shortcutLabel: String = HotKeyShortcutStore.load().displayName
@@ -91,6 +138,10 @@ final class WhisperBubbleModel: ObservableObject {
     private var previewRevealTask: Task<Void, Never>?
     private var pendingSelectedText: String?
     private var pendingAppContext: AppContext?
+    private var pendingFocusedFrame: CGRect?
+    private var completionBehavior: CompletionBehavior = .insertImmediately
+    private var pendingEditableAction: DictationAction = .insert
+    private var lastInsertion: LastInsertionRecord?
 
     func prepare() {
         isAccessibilityTrusted = accessibilityBridge.isTrusted
@@ -209,6 +260,12 @@ final class WhisperBubbleModel: ObservableObject {
         llmTestHealth = .warning("Not tested")
     }
 
+    func setGeminiAPIKey(_ newValue: String) {
+        llmSettings.geminiAPIKey = newValue
+        LLMSettingsStore.save(llmSettings)
+        llmTestHealth = .warning("Not tested")
+    }
+
     func testLLM() {
         llmTestHealth = .checking("Testing")
         let service = LLMService(settings: llmSettings, codexConfig: config)
@@ -258,11 +315,14 @@ final class WhisperBubbleModel: ObservableObject {
 
         isAccessibilityTrusted = accessibilityBridge.isTrusted
         setTranscript("", animated: false)
+        editableTranscript = ""
         level = 0
         mode = .preparing
         isCompleting = false
+        completionBehavior = .insertImmediately
 
         let targetFrame = accessibilityBridge.focusedElementFrame()
+        pendingFocusedFrame = targetFrame
         pendingSelectedText = accessibilityBridge.selectedText()
         pendingAppContext = accessibilityBridge.frontmostAppContext()
         focusHealth = focusedTextTargetHealth()
@@ -325,10 +385,13 @@ final class WhisperBubbleModel: ObservableObject {
         }
     }
 
-    func endPushToTalk() {
+    func endPushToTalk(releaseModifiers: UInt32 = 0) {
         guard isPushActive else { return }
         isPushActive = false
         audioCapture.stop()
+        completionBehavior = shortcut.isReviewModifierHeld(in: releaseModifiers)
+            ? .editBeforeInsert
+            : .insertImmediately
         mode = .finishing
         realtimeClient?.commit()
 
@@ -345,6 +408,7 @@ final class WhisperBubbleModel: ObservableObject {
         realtimeClient?.disconnect()
         previewRevealTask?.cancel()
         previewRevealTask = nil
+        editableTranscript = ""
     }
 
     private func appendTranscriptDelta(_ delta: String) {
@@ -456,6 +520,59 @@ final class WhisperBubbleModel: ObservableObject {
                 return
             }
 
+            if shouldAttemptLastInsertionRevision(for: command) {
+                let didRevise = try await reviseLastInsertion(
+                    with: command.text,
+                    forceRevision: command.wantsLastInsertRevision,
+                    finalAction: command.action
+                )
+                if didRevise {
+                    realtimeClient?.disconnect()
+                    realtimeClient = nil
+                    scheduleClose()
+                    return
+                }
+            }
+
+            if command.action == .fillFormFields {
+                let candidates = accessibilityBridge.formFieldCandidates()
+                commandLogger.notice("Form fill calling LLM transcriptChars=\(cleanText.count, privacy: .public) candidates=\(candidates.count, privacy: .public)")
+                let plan = try await LLMService(settings: llmSettings, codexConfig: config)
+                    .planFormFill(
+                        FormFillRequest(
+                            rawTranscript: cleanText,
+                            commandWord: commandWord,
+                            visibleFields: candidates.map(\.descriptor),
+                            appName: pendingAppContext?.name,
+                            bundleIdentifier: pendingAppContext?.bundleIdentifier
+                        )
+                    )
+                commandLogger.notice("Form fill LLM returned assignments=\(plan.fields.count, privacy: .public)")
+
+                guard !plan.fields.isEmpty else {
+                    fail("No form fields found.")
+                    return
+                }
+                let preview = plan.fields
+                    .map { "\($0.label): \($0.value)" }
+                    .joined(separator: "\n")
+                setTranscript(preview, animated: true)
+                performFormFill(plan.fields, candidates: candidates)
+                realtimeClient?.disconnect()
+                realtimeClient = nil
+                scheduleClose(after: 1.1)
+                return
+            }
+
+            if command.action.allowsEmptyText, command.text.isEmpty {
+                setTranscript("", animated: false)
+                perform(command.action, with: "")
+                realtimeClient?.disconnect()
+                realtimeClient = nil
+                scheduleClose()
+                return
+            }
+
             let effectiveMode = try await effectiveMode(for: command)
             let outputText = try await transformedText(for: command.text, mode: effectiveMode)
             guard !outputText.isEmpty else {
@@ -464,6 +581,12 @@ final class WhisperBubbleModel: ObservableObject {
             }
 
             setTranscript(outputText, animated: true)
+            if shouldEditBeforeInsert(for: command.action) {
+                presentEditableTranscript(outputText, action: command.action)
+                realtimeClient?.disconnect()
+                realtimeClient = nil
+                return
+            }
             perform(command.action, with: outputText)
         } catch {
             fail(error.localizedDescription)
@@ -491,9 +614,11 @@ final class WhisperBubbleModel: ObservableObject {
                 self?.bubblePresenter?.hide()
                 self?.mode = .idle
                 self?.setTranscript("", animated: false)
+                self?.editableTranscript = ""
                 self?.level = 0
                 self?.pendingSelectedText = nil
                 self?.pendingAppContext = nil
+                self?.pendingFocusedFrame = nil
             }
         }
     }
@@ -545,7 +670,10 @@ final class WhisperBubbleModel: ObservableObject {
                 )
             )
 
-        return response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DictationCommandParser.removeTrailingCommandWord(
+            from: response.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            commandWord: commandWord
+        )
     }
 
     private func selectedTextForRewrite(mode rewriteMode: DictationMode) async -> String? {
@@ -563,14 +691,275 @@ final class WhisperBubbleModel: ObservableObject {
         return fallback?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    func acceptEditableTranscript(submit: Bool = false) {
+        let text = editableTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            cancelEditableTranscript()
+            return
+        }
+
+        let action = submit ? .insertAndSubmit : pendingEditableAction
+        Task {
+            await restorePendingTargetForEditableInsert()
+            setTranscript(text, animated: true)
+            perform(action, with: text)
+            scheduleClose()
+        }
+    }
+
+    func copyEditableTranscript() {
+        let text = editableTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            cancelEditableTranscript()
+            return
+        }
+
+        accessibilityBridge.copyToClipboard(text)
+        setTranscript(text, animated: true)
+        mode = .copied
+        scheduleClose()
+    }
+
+    func cancelEditableTranscript() {
+        editableTranscript = ""
+        setTranscript("", animated: false)
+        mode = .dismissed
+        scheduleClose()
+    }
+
+    private func shouldEditBeforeInsert(for action: DictationAction) -> Bool {
+        guard completionBehavior == .editBeforeInsert else { return false }
+        switch action {
+        case .insert, .insertAndSubmit, .insertAndAdvanceField:
+            return true
+        case .moveToNextField, .moveToPreviousField, .clearField, .fillFormFields,
+             .copyOnly, .cancelToClipboard, .undoLastInsert:
+            return false
+        }
+    }
+
+    private func presentEditableTranscript(_ text: String, action: DictationAction) {
+        pendingEditableAction = action
+        editableTranscript = text
+        mode = .editing
+    }
+
+    private func restorePendingTargetForEditableInsert() async {
+        guard let processIdentifier = pendingAppContext?.processIdentifier else { return }
+        accessibilityBridge.activateApplication(processIdentifier: processIdentifier)
+        try? await Task.sleep(nanoseconds: 140_000_000)
+    }
+
+    private func shouldAttemptLastInsertionRevision(for command: DictationCommandResult) -> Bool {
+        guard !hasPendingSelectedText,
+              lastInsertion != nil,
+              command.requestedMode == nil,
+              !command.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+
+        return command.wantsLastInsertRevision || command.allowsLastInsertRevisionFallback
+    }
+
+    private func reviseLastInsertion(
+        with instruction: String,
+        forceRevision: Bool,
+        finalAction: DictationAction
+    ) async throws -> Bool {
+        let trimmedInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedInstruction = DictationCommandParser.sanitizeRevisionInstruction(
+            trimmedInstruction,
+            commandWord: commandWord
+        )
+        guard !sanitizedInstruction.isEmpty else {
+            throw WhisperBubbleModelError.missingRevisionInstruction
+        }
+        guard let lastInsertion, !lastInsertion.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw WhisperBubbleModelError.missingLastInsertion
+        }
+
+        mode = .revising
+        commandLogger.notice(
+            "Last insert revision requested force=\(forceRevision, privacy: .public) action=\(finalAction.statusLabel, privacy: .public) instructionChars=\(sanitizedInstruction.count, privacy: .public) rawInstructionChars=\(trimmedInstruction.count, privacy: .public) sourceChars=\(lastInsertion.text.count, privacy: .public)"
+        )
+
+        let revision = try await revisedLastInsertionText(
+            source: lastInsertion.text,
+            instruction: sanitizedInstruction,
+            forceRevision: forceRevision
+        )
+
+        guard revision.shouldRevise else {
+            commandLogger.notice("Last insert revision planner declined fallback instruction")
+            if forceRevision {
+                throw WhisperBubbleModelError.emptyRevision
+            }
+            return false
+        }
+
+        let revisedText = DictationCommandParser.removeTrailingCommandWord(
+            from: revision.text,
+            commandWord: commandWord
+        )
+        guard !revisedText.isEmpty else {
+            throw WhisperBubbleModelError.emptyRevision
+        }
+        if revisedText == lastInsertion.text {
+            commandLogger.notice("Last insert revision returned unchanged text")
+            if forceRevision {
+                throw WhisperBubbleModelError.unchangedRevision
+            }
+            return false
+        }
+
+        setTranscript(revisedText, animated: true)
+        commandLogger.notice(
+            "Last insert revision produced outputChars=\(revisedText.count, privacy: .public) unchanged=\((revisedText == lastInsertion.text), privacy: .public)"
+        )
+
+        if finalAction == .copyOnly {
+            accessibilityBridge.copyToClipboard(revisedText)
+            mode = .copiedRevision
+        } else if canSafelyReplace(lastInsertion) {
+            accessibilityBridge.undoLastAction()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            accessibilityBridge.insert(
+                revisedText,
+                submit: finalAction == .insertAndSubmit,
+                advanceField: finalAction == .insertAndAdvanceField
+            )
+            recordLastInsertion(revisedText, action: finalAction)
+            mode = .replaced
+        } else {
+            accessibilityBridge.copyToClipboard(revisedText)
+            mode = .copiedRevision
+        }
+        return true
+    }
+
+    private func revisedLastInsertionText(
+        source: String,
+        instruction: String,
+        forceRevision: Bool
+    ) async throws -> LastInsertRevisionResponse {
+        if let localRevision = localReplacementRevision(source: source, instruction: instruction) {
+            commandLogger.notice("Last insert revision used local replacement")
+            return LastInsertRevisionResponse(
+                shouldRevise: true,
+                text: localRevision.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+
+        commandLogger.notice("Last insert revision calling LLM")
+        let response = try await LLMService(settings: llmSettings, codexConfig: config)
+            .reviseLastInsert(
+                LastInsertRevisionRequest(
+                    instruction: instruction,
+                    previousText: source,
+                    forceRevision: forceRevision,
+                    commandWord: commandWord,
+                    appName: pendingAppContext?.name,
+                    bundleIdentifier: pendingAppContext?.bundleIdentifier
+                )
+            )
+        commandLogger.notice(
+            "Last insert revision LLM returned shouldRevise=\(response.shouldRevise, privacy: .public) outputChars=\(response.text.count, privacy: .public) unchanged=\((response.text == source), privacy: .public)"
+        )
+        return response
+    }
+
+    private func localReplacementRevision(source: String, instruction: String) -> String? {
+        let patterns = [
+            #"(?i)^\s*(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+?)\s*$"#,
+            #"(?i)^\s*fix\s+(.+?)\s+(?:to|as)\s+(.+?)\s*$"#
+        ]
+
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(instruction.startIndex..<instruction.endIndex, in: instruction)
+            guard let match = regex.firstMatch(in: instruction, range: range),
+                  match.numberOfRanges == 3,
+                  let oldRange = Range(match.range(at: 1), in: instruction),
+                  let newRange = Range(match.range(at: 2), in: instruction)
+            else {
+                continue
+            }
+
+            let oldValue = String(instruction[oldRange]).trimmingCharacters(in: .punctuationCharacters)
+            let newValue = String(instruction[newRange]).trimmingCharacters(in: .punctuationCharacters)
+            guard !oldValue.isEmpty, !newValue.isEmpty else { continue }
+
+            if let sourceRange = source.range(of: oldValue, options: [.caseInsensitive, .diacriticInsensitive]) {
+                var revised = source
+                revised.replaceSubrange(sourceRange, with: newValue)
+                return revised
+            }
+        }
+
+        return nil
+    }
+
+    private func canSafelyReplace(_ record: LastInsertionRecord) -> Bool {
+        guard record.action == .insert,
+              Date().timeIntervalSince(record.createdAt) <= 120,
+              sameApp(record.appContext, pendingAppContext),
+              sameFrame(record.focusedFrame, pendingFocusedFrame ?? accessibilityBridge.focusedElementFrame())
+        else {
+            return false
+        }
+
+        return true
+    }
+
+    private func sameApp(_ lhs: AppContext?, _ rhs: AppContext?) -> Bool {
+        if let lhsPID = lhs?.processIdentifier, let rhsPID = rhs?.processIdentifier {
+            return lhsPID == rhsPID
+        }
+        guard let lhsBundle = lhs?.bundleIdentifier, let rhsBundle = rhs?.bundleIdentifier else {
+            return false
+        }
+        return lhsBundle == rhsBundle
+    }
+
+    private func sameFrame(_ lhs: CGRect?, _ rhs: CGRect?) -> Bool {
+        guard let lhs, let rhs else { return true }
+        let tolerance: CGFloat = 4
+        return abs(lhs.minX - rhs.minX) <= tolerance
+            && abs(lhs.minY - rhs.minY) <= tolerance
+            && abs(lhs.width - rhs.width) <= tolerance
+            && abs(lhs.height - rhs.height) <= tolerance
+    }
+
     private func perform(_ action: DictationAction, with text: String) {
         switch action {
         case .insert:
             accessibilityBridge.insert(text)
             mode = .inserted
+            recordLastInsertion(text, action: action)
         case .insertAndSubmit:
             accessibilityBridge.insert(text, submit: true)
             mode = .inserted
+            recordLastInsertion(text, action: action)
+        case .insertAndAdvanceField:
+            if text.isEmpty {
+                accessibilityBridge.moveToNextField()
+            } else {
+                accessibilityBridge.insert(text, advanceField: true)
+                recordLastInsertion(text, action: action)
+            }
+            mode = .advancedField
+        case .moveToNextField:
+            accessibilityBridge.moveToNextField()
+            mode = .advancedField
+        case .moveToPreviousField:
+            accessibilityBridge.moveToPreviousField()
+            mode = .previousField
+        case .clearField:
+            accessibilityBridge.clearFocusedField()
+            mode = .cleared
+        case .fillFormFields:
+            mode = .filledForm
         case .copyOnly:
             accessibilityBridge.copyToClipboard(text)
             mode = .copied
@@ -581,6 +970,146 @@ final class WhisperBubbleModel: ObservableObject {
             accessibilityBridge.undoLastAction()
             mode = .undone
         }
+    }
+
+    private func performFormFill(
+        _ fields: [FormFillAssignment],
+        candidates: [AccessibleFormFieldCandidate]
+    ) {
+        let resolvedFields = resolveFormAssignments(fields, candidates: candidates)
+        let mappedCount = resolvedFields.filter { $0.fieldID > 0 }.count
+        commandLogger.notice(
+            "Form fill resolved mappedFields=\(mappedCount, privacy: .public) assignments=\(resolvedFields.count, privacy: .public) candidates=\(candidates.count, privacy: .public)"
+        )
+
+        if accessibilityBridge.applyMappedFormAssignments(resolvedFields, candidates: candidates) {
+            commandLogger.notice("Form fill applied mapped AX assignments count=\(resolvedFields.count, privacy: .public)")
+            mode = .filledForm
+            return
+        }
+
+        commandLogger.notice(
+            "Form fill fell back to tab order assignments=\(resolvedFields.count, privacy: .public) candidates=\(candidates.count, privacy: .public)"
+        )
+        accessibilityBridge.fillFormFields(resolvedFields.map(\.value))
+        mode = .filledForm
+    }
+
+    private func resolveFormAssignments(
+        _ fields: [FormFillAssignment],
+        candidates: [AccessibleFormFieldCandidate]
+    ) -> [FormFillAssignment] {
+        let candidateByID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
+        var usedIDs = Set<Int>()
+
+        return fields.map { assignment in
+            if let candidate = candidateByID[assignment.fieldID],
+               candidate.isSettable,
+               !usedIDs.contains(candidate.id) {
+                usedIDs.insert(candidate.id)
+                return assignment
+            }
+
+            if let candidate = bestCandidate(for: assignment.label, candidates: candidates, excluding: usedIDs),
+               candidate.isSettable {
+                usedIDs.insert(candidate.id)
+                return FormFillAssignment(
+                    fieldID: candidate.id,
+                    label: assignment.label,
+                    value: assignment.value
+                )
+            }
+
+            return FormFillAssignment(
+                fieldID: 0,
+                label: assignment.label,
+                value: assignment.value
+            )
+        }
+    }
+
+    private func bestCandidate(
+        for assignmentLabel: String,
+        candidates: [AccessibleFormFieldCandidate],
+        excluding usedIDs: Set<Int>
+    ) -> AccessibleFormFieldCandidate? {
+        let scored = candidates
+            .filter { !usedIDs.contains($0.id) }
+            .map { candidate in
+                (candidate: candidate, score: formLabelScore(assignmentLabel, candidate: candidate))
+            }
+            .filter { $0.score >= 0.55 }
+            .sorted { lhs, rhs in
+                if lhs.score == rhs.score {
+                    return lhs.candidate.id < rhs.candidate.id
+                }
+                return lhs.score > rhs.score
+            }
+
+        guard let best = scored.first else { return nil }
+        if scored.count > 1, scored[1].score == best.score {
+            return nil
+        }
+        return best.candidate
+    }
+
+    private func formLabelScore(_ assignmentLabel: String, candidate: AccessibleFormFieldCandidate) -> Double {
+        let requestedTokens = normalizedFieldTokens(assignmentLabel)
+        let candidateText = ([candidate.label] + candidate.associatedLabels).joined(separator: " ")
+        let candidateTokens = normalizedFieldTokens(candidateText)
+        guard !requestedTokens.isEmpty, !candidateTokens.isEmpty else { return 0 }
+
+        let overlap = requestedTokens.intersection(candidateTokens).count
+        var score = Double(overlap) / Double(requestedTokens.count)
+
+        let requestedPhrase = normalizedFieldPhrase(assignmentLabel)
+        let candidatePhrase = normalizedFieldPhrase(candidateText)
+        if !requestedPhrase.isEmpty,
+           !candidatePhrase.isEmpty,
+           (candidatePhrase.contains(requestedPhrase) || requestedPhrase.contains(candidatePhrase)) {
+            score = max(score, 0.95)
+        }
+
+        return score
+    }
+
+    private func normalizedFieldTokens(_ text: String) -> Set<String> {
+        let stopwords: Set<String> = [
+            "field", "text", "input", "value", "required", "optional",
+            "enter", "type", "axtextfield", "axtextarea", "axcombobox",
+            "combo", "box"
+        ]
+
+        return Set(
+            normalizedFieldPhrase(text)
+                .split(separator: " ")
+                .map(String.init)
+                .filter { $0.count > 1 && !stopwords.contains($0) }
+        )
+    }
+
+    private func normalizedFieldPhrase(_ text: String) -> String {
+        let normalized = text.lowercased()
+            .replacingOccurrences(of: "e-mail", with: "email")
+            .replacingOccurrences(of: "e mail", with: "email")
+        let scalars = normalized.unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(scalars)
+            .split(separator: " ")
+            .joined(separator: " ")
+    }
+
+    private func recordLastInsertion(_ text: String, action: DictationAction) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        lastInsertion = LastInsertionRecord(
+            text: cleaned,
+            action: action,
+            appContext: pendingAppContext,
+            focusedFrame: pendingFocusedFrame,
+            createdAt: Date()
+        )
     }
 
     private func currentLanguageCode() -> String? {
@@ -596,13 +1125,36 @@ final class WhisperBubbleModel: ObservableObject {
     }
 }
 
+private extension DictationAction {
+    var allowsEmptyText: Bool {
+        switch self {
+        case .insertAndAdvanceField, .moveToNextField, .moveToPreviousField, .clearField:
+            true
+        case .insert, .insertAndSubmit, .fillFormFields, .copyOnly, .cancelToClipboard, .undoLastInsert:
+            false
+        }
+    }
+}
+
 private enum WhisperBubbleModelError: LocalizedError {
     case missingSelection
+    case missingLastInsertion
+    case missingRevisionInstruction
+    case emptyRevision
+    case unchangedRevision
 
     var errorDescription: String? {
         switch self {
         case .missingSelection:
             "No selected text found."
+        case .missingLastInsertion:
+            "No recent insert to revise."
+        case .missingRevisionInstruction:
+            "No revision instruction found."
+        case .emptyRevision:
+            "The revision was empty."
+        case .unchangedRevision:
+            "The revision did not change the previous text."
         }
     }
 }

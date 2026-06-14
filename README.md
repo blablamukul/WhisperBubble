@@ -70,18 +70,35 @@ hello there enter bubble        -> insert, then press Return
 hello there copy bubble         -> copy only
 hello there scratch that bubble -> copy only and do not insert
 undo last bubble                -> press Command-Z
+John Smith tab bubble           -> insert, then move to the next field
+next bubble                     -> move to the next field
+previous field bubble           -> move to the previous field
+clear field bubble              -> clear the focused field
+name John email j@example.com form bubble
+                                -> parse with LLM, then fill mapped fields or tab order
+email j@example.com name John form bubble
+                                -> fills by field labels when the app exposes them
+make that shorter bubble        -> revise the last safe insert
+replace Friday with Thursday bubble
+                                -> locally patch the last safe insert when possible
 make this warmer                -> rewrite selected text when text is selected
 hello there polish bubble       -> polish, then insert
 ```
 
-The LLM settings let you choose Azure or Gemini, edit both model names, and run
-a test request. Azure uses the same Codex proxy base as realtime transcription;
-Gemini reads `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or
-`GOOGLE_GENERATIVE_AI_API_KEY` from the app environment.
+Hold the review modifier while releasing the push-to-talk shortcut to edit the
+final transcript in the bubble before insertion. The review modifier is Option
+unless Option is already part of your push-to-talk shortcut; in that case it is
+Shift.
+
+The LLM settings let you choose Azure or Gemini, edit both model names, paste a
+Gemini API key, and run a test request. Azure uses the same Codex proxy base as
+realtime transcription. Gemini keys entered in the menu are stored in the macOS
+Keychain; environment variables are used only as a fallback.
 
 ## Docs
 
 - [Development](docs/DEVELOPMENT.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Dictation Workflows](docs/DICTATION_WORKFLOWS.md)
 - [Distribution](docs/DISTRIBUTION.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

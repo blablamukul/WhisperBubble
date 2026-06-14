@@ -55,7 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyCode: shortcut.keyCode,
             modifiers: shortcut.modifiers,
             onPress: { [weak model] in model?.beginPushToTalk() },
-            onRelease: { [weak model] in model?.endPushToTalk() }
+            onRelease: { [weak model] releaseModifiers in
+                model?.endPushToTalk(releaseModifiers: releaseModifiers)
+            }
         )
     }
 }

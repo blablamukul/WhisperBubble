@@ -38,4 +38,11 @@ final class BubbleLayoutTests: XCTestCase {
 
         XCTAssertEqual(compact.size.width, expanded.size.width)
     }
+
+    func testEditingBubbleUsesReviewSize() {
+        let metrics = BubbleLayout.metrics(transcript: "editable text", mode: .editing)
+
+        XCTAssertEqual(metrics.size, CGSize(width: 430, height: 176))
+        XCTAssertEqual(metrics.cornerRadius, 26)
+    }
 }

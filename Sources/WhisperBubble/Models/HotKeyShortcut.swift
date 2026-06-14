@@ -31,6 +31,17 @@ struct HotKeyShortcut: Equatable {
         return parts.joined(separator: " ")
     }
 
+    var reviewModifierName: String {
+        modifiers & UInt32(optionKey) == 0 ? "Option" : "Shift"
+    }
+
+    func isReviewModifierHeld(in releaseModifiers: UInt32) -> Bool {
+        let reviewModifier = modifiers & UInt32(optionKey) == 0
+            ? UInt32(optionKey)
+            : UInt32(shiftKey)
+        return releaseModifiers & reviewModifier != 0
+    }
+
     static func from(event: NSEvent) -> HotKeyShortcut? {
         guard event.keyCode != UInt16(kVK_Escape) else { return nil }
 

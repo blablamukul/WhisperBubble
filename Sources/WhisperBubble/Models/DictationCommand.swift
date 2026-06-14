@@ -3,6 +3,11 @@ import Foundation
 enum DictationAction: Equatable {
     case insert
     case insertAndSubmit
+    case insertAndAdvanceField
+    case moveToNextField
+    case moveToPreviousField
+    case clearField
+    case fillFormFields
     case copyOnly
     case cancelToClipboard
     case undoLastInsert
@@ -13,6 +18,14 @@ enum DictationAction: Equatable {
             "Inserted"
         case .insertAndSubmit:
             "Inserted"
+        case .insertAndAdvanceField, .moveToNextField:
+            "Next Field"
+        case .moveToPreviousField:
+            "Previous Field"
+        case .clearField:
+            "Cleared"
+        case .fillFormFields:
+            "Filled Form"
         case .copyOnly:
             "Copied"
         case .cancelToClipboard:
@@ -29,6 +42,8 @@ struct DictationCommandResult: Equatable {
     let usedCommand: Bool
     let requestedMode: DictationMode?
     let wantsSelectionRewrite: Bool
+    let wantsLastInsertRevision: Bool
+    let allowsLastInsertRevisionFallback: Bool
 }
 
 enum DictationCommandParser {
@@ -52,11 +67,28 @@ enum DictationCommandParser {
             return result(text: "", action: .undoLastInsert, usedCommand: true)
         }
 
+        if hasSuffix(["form", token], in: trimmed) {
+            let formText = removingSuffix(2, from: trimmed)
+            return result(
+                text: formText,
+                action: .fillFormFields,
+                usedCommand: true
+            )
+        }
+
         let commandPatterns: [([String], DictationAction)] = [
             (["enter", token], .insertAndSubmit),
             (["send", token], .insertAndSubmit),
             (["submit", token], .insertAndSubmit),
             (["return", token], .insertAndSubmit),
+            (["tab", token], .insertAndAdvanceField),
+            (["next", token], .insertAndAdvanceField),
+            (["next", "field", token], .insertAndAdvanceField),
+            (["back", token], .moveToPreviousField),
+            (["previous", token], .moveToPreviousField),
+            (["previous", "field", token], .moveToPreviousField),
+            (["clear", token], .clearField),
+            (["clear", "field", token], .clearField),
             (["copy", token], .copyOnly),
             (["copy", "that", token], .copyOnly),
             (["scratch", "that", token], .cancelToClipboard),
@@ -69,10 +101,13 @@ enum DictationCommandParser {
         ]
 
         for (words, action) in commandPatterns where hasSuffix(words, in: trimmed) {
+            let commandText = removingSuffix(words.count, from: trimmed)
             return result(
-                text: removingSuffix(words.count, from: trimmed),
+                text: commandText,
                 action: action,
-                usedCommand: true
+                usedCommand: true,
+                wantsLastInsertRevision: looksLikeLastInsertRevisionInstruction(commandText),
+                allowsLastInsertRevisionFallback: !commandText.isEmpty
             )
         }
 
@@ -110,7 +145,9 @@ enum DictationCommandParser {
                 text: textWithoutToken,
                 action: .insert,
                 usedCommand: true,
-                wantsSelectionRewrite: looksLikeSelectionRewriteInstruction(textWithoutToken)
+                wantsSelectionRewrite: looksLikeSelectionRewriteInstruction(textWithoutToken),
+                wantsLastInsertRevision: looksLikeLastInsertRevisionInstruction(textWithoutToken),
+                allowsLastInsertRevisionFallback: true
             )
         }
 
@@ -138,19 +175,80 @@ enum DictationCommandParser {
             || words.contains("text")
     }
 
+    static func looksLikeLastInsertRevisionInstruction(_ text: String) -> Bool {
+        let words = normalizedWords(in: text)
+        guard let first = words.first else { return false }
+        let revisionVerbs: Set<String> = [
+            "make", "rewrite", "rephrase", "shorten", "expand", "summarize",
+            "turn", "convert", "change", "fix", "improve", "polish", "clean",
+            "simplify", "sweeten", "warm", "soften", "replace"
+        ]
+        guard revisionVerbs.contains(first) else { return false }
+
+        if ["replace", "change", "fix"].contains(first) {
+            return true
+        }
+
+        return words.contains("that")
+            || words.contains("last")
+            || words.contains("previous")
+            || words.contains("it")
+            || words.contains("one")
+    }
+
+    static func sanitizeRevisionInstruction(_ text: String, commandWord: String) -> String {
+        let token = normalizedCommandWord(commandWord)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !trimmed.isEmpty else {
+            return trimmed
+        }
+
+        let withoutCommandWord = removingStandaloneWord(token, from: trimmed)
+        let collapsed = withoutCommandWord
+            .split { $0.isWhitespace }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return deduplicatingRepeatedInstruction(collapsed)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+    }
+
+    static func removeTrailingCommandWord(from text: String, commandWord: String) -> String {
+        let token = normalizedCommandWord(commandWord)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !trimmed.isEmpty else {
+            return trimmed
+        }
+
+        var words = trimmed.split { $0.isWhitespace }.map(String.init)
+        guard let last = words.last,
+              normalizedWords(in: last) == [token]
+        else {
+            return trimmed
+        }
+
+        words.removeLast()
+        return words
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func result(
         text: String,
         action: DictationAction,
         usedCommand: Bool,
         requestedMode: DictationMode? = nil,
-        wantsSelectionRewrite: Bool = false
+        wantsSelectionRewrite: Bool = false,
+        wantsLastInsertRevision: Bool = false,
+        allowsLastInsertRevisionFallback: Bool = false
     ) -> DictationCommandResult {
         DictationCommandResult(
             text: text,
             action: action,
             usedCommand: usedCommand,
             requestedMode: requestedMode,
-            wantsSelectionRewrite: wantsSelectionRewrite
+            wantsSelectionRewrite: wantsSelectionRewrite,
+            wantsLastInsertRevision: wantsLastInsertRevision,
+            allowsLastInsertRevisionFallback: allowsLastInsertRevisionFallback
         )
     }
 
@@ -179,5 +277,41 @@ enum DictationCommandParser {
 
     private static func normalizedCommandWord(_ text: String) -> String {
         normalizedWords(in: text).first ?? ""
+    }
+
+    private static func removingStandaloneWord(_ word: String, from text: String) -> String {
+        let escaped = NSRegularExpression.escapedPattern(for: word)
+        let pattern = #"(?i)(?<![A-Za-z0-9])"# + escaped + #"(?![A-Za-z0-9])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return text
+        }
+
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(
+            in: text,
+            range: range,
+            withTemplate: " "
+        )
+    }
+
+    private static func deduplicatingRepeatedInstruction(_ text: String) -> String {
+        let words = text.split { $0.isWhitespace }.map(String.init)
+        guard words.count >= 4, words.count.isMultiple(of: 2) else {
+            return text
+        }
+
+        let midpoint = words.count / 2
+        let left = words[..<midpoint].map(normalizedComparisonWord)
+        let right = words[midpoint...].map(normalizedComparisonWord)
+        guard left == Array(right) else {
+            return text
+        }
+
+        return words[..<midpoint].joined(separator: " ")
+    }
+
+    private static func normalizedComparisonWord(_ word: String) -> String {
+        word.lowercased()
+            .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
     }
 }

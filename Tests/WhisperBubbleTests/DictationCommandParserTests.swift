@@ -81,4 +81,124 @@ final class DictationCommandParserTests: XCTestCase {
         XCTAssertFalse(result.wantsSelectionRewrite)
         XCTAssertNil(result.requestedMode)
     }
+
+    func testTabCommandInsertsAndAdvancesField() {
+        let result = DictationCommandParser.parse(
+            "John Smith tab bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "John Smith")
+        XCTAssertEqual(result.action, .insertAndAdvanceField)
+    }
+
+    func testNextCommandCanAdvanceWithoutText() {
+        let result = DictationCommandParser.parse(
+            "next bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "")
+        XCTAssertEqual(result.action, .insertAndAdvanceField)
+    }
+
+    func testPreviousFieldCommandMovesBackward() {
+        let result = DictationCommandParser.parse(
+            "previous field bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "")
+        XCTAssertEqual(result.action, .moveToPreviousField)
+    }
+
+    func testClearFieldCommandClearsFocusedField() {
+        let result = DictationCommandParser.parse(
+            "clear field bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "")
+        XCTAssertEqual(result.action, .clearField)
+    }
+
+    func testRevisionCommandTargetsLastInsert() {
+        let result = DictationCommandParser.parse(
+            "make that shorter bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "make that shorter")
+        XCTAssertTrue(result.wantsLastInsertRevision)
+        XCTAssertTrue(result.allowsLastInsertRevisionFallback)
+    }
+
+    func testRevisionIntentRequiresCommandWord() {
+        let result = DictationCommandParser.parse(
+            "make that shorter",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertFalse(result.wantsLastInsertRevision)
+    }
+
+    func testPlainCommandWordCanFallbackToLLMRevisionPlanner() {
+        let result = DictationCommandParser.parse(
+            "Could you please summarize the feature we pushed yesterday bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "Could you please summarize the feature we pushed yesterday")
+        XCTAssertFalse(result.wantsLastInsertRevision)
+        XCTAssertTrue(result.allowsLastInsertRevisionFallback)
+    }
+
+    func testRevisionCanCombineWithSubmitCommand() {
+        let result = DictationCommandParser.parse(
+            "make that warmer enter bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.text, "make that warmer")
+        XCTAssertEqual(result.action, .insertAndSubmit)
+        XCTAssertTrue(result.wantsLastInsertRevision)
+        XCTAssertTrue(result.allowsLastInsertRevisionFallback)
+    }
+
+    func testRevisionInstructionSanitizerRemovesCommandWordContamination() {
+        let result = DictationCommandParser.sanitizeRevisionInstruction(
+            "Make that shorter and warmer. Bubble Make that shorter and warmer",
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result, "Make that shorter and warmer")
+    }
+
+    func testRevisionOutputSanitizerRemovesTrailingCommandWord() {
+        let result = DictationCommandParser.removeTrailingCommandWord(
+            from: "Could you summarize yesterday's feature quickly? Bubble",
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result, "Could you summarize yesterday's feature quickly?")
+    }
+
+    func testFormCommandRoutesToLLMPlanner() {
+        let result = DictationCommandParser.parse(
+            "name John Smith email john@example.com company Acme notes called twice form bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .fillFormFields)
+        XCTAssertEqual(result.text, "name John Smith email john@example.com company Acme notes called twice")
+    }
 }

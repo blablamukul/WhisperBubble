@@ -5,9 +5,9 @@ final class GlobalHotKey {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private let onPress: () -> Void
-    private let onRelease: () -> Void
+    private let onRelease: (UInt32) -> Void
 
-    init(keyCode: UInt32, modifiers: UInt32, onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
+    init(keyCode: UInt32, modifiers: UInt32, onPress: @escaping () -> Void, onRelease: @escaping (UInt32) -> Void) {
         self.onPress = onPress
         self.onRelease = onRelease
 
@@ -26,7 +26,7 @@ final class GlobalHotKey {
                 if kind == UInt32(kEventHotKeyPressed) {
                     hotKey.onPress()
                 } else if kind == UInt32(kEventHotKeyReleased) {
-                    hotKey.onRelease()
+                    hotKey.onRelease(UInt32(GetCurrentKeyModifiers()))
                 }
                 return noErr
             },

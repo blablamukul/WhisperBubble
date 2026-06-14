@@ -8,6 +8,21 @@ struct BubbleView: View {
         let previewText = model.transcript.isEmpty ? targetSubtitle : model.previewTranscript
         let metrics = BubbleLayout.metrics(transcript: previewText, mode: model.mode)
 
+        Group {
+            if model.mode == .editing {
+                editorContent(metrics: metrics)
+            } else {
+                statusContent(previewText: previewText, metrics: metrics)
+            }
+        }
+        .frame(width: metrics.size.width, height: metrics.size.height)
+        .bubbleSurface(cornerRadius: metrics.cornerRadius)
+        .animation(.easeInOut(duration: 0.16), value: model.mode)
+        .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
+        .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
+    }
+
+    private func statusContent(previewText: String, metrics: BubbleMetrics) -> some View {
         HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
             SignalGlyph(level: model.level, mode: model.mode)
                 .frame(width: 28, height: 28)
@@ -31,11 +46,58 @@ struct BubbleView: View {
         }
         .padding(.horizontal, metrics.horizontalPadding)
         .padding(.vertical, metrics.verticalPadding)
-        .frame(width: metrics.size.width, height: metrics.size.height)
-        .bubbleSurface()
-        .animation(.easeInOut(duration: 0.16), value: model.mode)
-        .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
-        .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
+    }
+
+    private func editorContent(metrics: BubbleMetrics) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                SignalGlyph(level: model.level, mode: model.mode)
+                    .frame(width: 24, height: 24)
+
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 0)
+
+                iconButton("doc.on.doc", help: "Copy") {
+                    model.copyEditableTranscript()
+                }
+
+                iconButton("xmark", help: "Cancel") {
+                    model.cancelEditableTranscript()
+                }
+
+                iconButton("return", help: "Insert") {
+                    model.acceptEditableTranscript()
+                }
+            }
+
+            EditableTranscriptView(
+                text: Binding(
+                    get: { model.editableTranscript },
+                    set: { model.editableTranscript = $0 }
+                ),
+                onCommit: { model.acceptEditableTranscript() },
+                onSubmit: { model.acceptEditableTranscript(submit: true) },
+                onCancel: { model.cancelEditableTranscript() },
+                onCopy: { model.copyEditableTranscript() }
+            )
+            .frame(height: 104)
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+    }
+
+    private func iconButton(_ systemName: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.borderless)
+        .contentShape(Rectangle())
+        .help(help)
     }
 
     private var title: String {
@@ -48,11 +110,29 @@ struct BubbleView: View {
             "Listening"
         case .finishing:
             "Finishing"
+        case .editing:
+            "Review"
+        case .revising:
+            "Revising"
         case .inserted:
             "Inserted"
+        case .replaced:
+            "Replaced"
+        case .advancedField:
+            "Next Field"
+        case .previousField:
+            "Previous Field"
+        case .cleared:
+            "Cleared"
+        case .filledForm:
+            "Filled Form"
         case .copied:
             "Copied"
+        case .copiedRevision:
+            "Copied Revision"
         case .cancelled:
+            "Cancelled"
+        case .dismissed:
             "Cancelled"
         case .undone:
             "Undone"
@@ -75,12 +155,30 @@ struct BubbleView: View {
             return "Speak normally"
         case .finishing:
             return "Finalizing transcript"
+        case .editing:
+            return model.editableTranscript
+        case .revising:
+            return "Revising last insert"
         case .inserted:
             return "Done"
+        case .replaced:
+            return "Last insert replaced"
+        case .advancedField:
+            return "Moved focus"
+        case .previousField:
+            return "Moved back"
+        case .cleared:
+            return "Field cleared"
+        case .filledForm:
+            return "Fields filled"
         case .copied:
             return "Ready to paste"
+        case .copiedRevision:
+            return "Revision on clipboard"
         case .cancelled:
             return "Kept on clipboard"
+        case .dismissed:
+            return "No insert"
         case .undone:
             return "Last insert undone"
         case .failed(let message):
@@ -96,26 +194,41 @@ struct BubbleMetrics: Equatable {
     let subtitleMaxWidth: CGFloat
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
+    let cornerRadius: CGFloat
 
     var isExpanded: Bool {
-        previewLineLimit > 1
+        previewLineLimit > 1 || size.height > 80
     }
 }
 
 enum BubbleLayout {
     static func metrics(transcript: String, mode: BubbleMode) -> BubbleMetrics {
+        if mode == .editing {
+            let horizontalPadding: CGFloat = 16
+            return BubbleMetrics(
+                size: CGSize(width: 430, height: 176),
+                previewLineLimit: 4,
+                subtitleMaxWidth: 430 - horizontalPadding * 2,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: 13,
+                cornerRadius: 26
+            )
+        }
+
         let preview = previewSizingText(transcript: transcript, mode: mode)
         let lineLimit = lineLimit(for: preview)
         let size = size(for: lineLimit)
         let horizontalPadding: CGFloat = lineLimit > 1 ? 17 : 15
         let verticalPadding: CGFloat = lineLimit > 1 ? 13 : 0
+        let cornerRadius: CGFloat = lineLimit > 1 ? 24 : size.height / 2
 
         return BubbleMetrics(
             size: size,
             previewLineLimit: lineLimit,
             subtitleMaxWidth: size.width - horizontalPadding * 2 - 28 - 11 - 8,
             horizontalPadding: horizontalPadding,
-            verticalPadding: verticalPadding
+            verticalPadding: verticalPadding,
+            cornerRadius: cornerRadius
         )
     }
 
@@ -203,11 +316,29 @@ private struct SignalGlyph: View {
             "waveform"
         case .finishing:
             "text.alignleft"
+        case .editing:
+            "text.cursor"
+        case .revising:
+            "wand.and.sparkles"
         case .inserted:
             "checkmark"
+        case .replaced:
+            "arrow.triangle.2.circlepath"
+        case .advancedField:
+            "arrow.forward.to.line"
+        case .previousField:
+            "arrow.backward.to.line"
+        case .cleared:
+            "delete.left"
+        case .filledForm:
+            "list.bullet.rectangle.portrait"
         case .copied:
             "doc.on.clipboard"
+        case .copiedRevision:
+            "doc.on.clipboard"
         case .cancelled:
+            "xmark"
+        case .dismissed:
             "xmark"
         case .undone:
             "arrow.uturn.backward"
@@ -251,14 +382,14 @@ private struct LevelBars: View {
 
 private extension View {
     @ViewBuilder
-    func bubbleSurface() -> some View {
+    func bubbleSurface(cornerRadius: CGFloat) -> some View {
         if #available(macOS 26.0, *) {
             // Glass is supplied at the window level by NSGlassEffectView; the
             // SwiftUI content stays fully transparent on top of it.
             self
         } else {
             self.background {
-                Capsule(style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(.ultraThinMaterial)
             }
         }

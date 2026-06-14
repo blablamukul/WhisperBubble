@@ -57,10 +57,67 @@ name matches a deployed Azure model. The default rewrite deployment is:
 gpt-5.4-nano
 ```
 
-For Gemini, launch the app with one of these environment variables available:
+For Gemini, select the Gemini provider in the menu and paste the key into the
+Gemini API Key field. WhisperBubble stores this key in the macOS Keychain. If no
+menu key is set, it falls back to one of these environment variables:
 
 ```text
 GEMINI_API_KEY
 GOOGLE_API_KEY
 GOOGLE_GENERATIVE_AI_API_KEY
 ```
+
+## Correction Says Revising But Text Is Unchanged
+
+Correction commands use either local replacement or the configured LLM. To see
+which path ran, stream command logs:
+
+```bash
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Commands"'
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "LLM"'
+```
+
+Look for:
+
+- `Last insert revision used local replacement`
+- `Last insert revision calling LLM`
+- `Last insert revision LLM returned ... unchanged=true`
+- `Last insert revision planner declined fallback instruction`
+- `Last insert revision returned unchanged text`
+
+If the app logs `calling LLM` and `unchanged=true`, the model returned the same
+text. WhisperBubble treats that as a failed forced revision instead of replacing
+text with an identical result. Tighten the spoken instruction, for example `make
+the previous sentence under eight words bubble`, or inspect the configured model
+in the menu.
+
+## Form Fill Uses Tab Order Instead Of Labels
+
+`form bubble` asks the LLM to map the raw transcript to visible Accessibility
+fields. Direct mapped fill works when every returned field maps to a settable AX
+text field. WhisperBubble sends the LLM each field's own Accessibility label and
+nearby visible static labels, then runs a deterministic local label match for
+any returned `field_id: 0`. Browser page fields exposed through `AXWebArea` are
+preferred over browser toolbar fields such as Chrome's address/search bar.
+Otherwise WhisperBubble falls back to tab-order fill.
+
+Use command logs to see the path:
+
+```bash
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Commands"'
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Accessibility"'
+```
+
+If you see `Form fill fell back to tab order`, the target app probably exposed
+missing labels, non-settable fields, duplicate-looking labels, or an incomplete
+Accessibility tree. The Accessibility log line `Form AX snapshot ...` shows how
+many fields and labels were found and whether traversal hit a limit. The exact
+field descriptors sent to the LLM are in the newest trace file under:
+
+```text
+~/Library/Application Support/com.mukul.WhisperBubble/LLMTraces
+```
+
+If the trace only shows browser chrome instead of page fields, focus the first
+field and try again. If the app still does not expose page fields, speak values
+in tab order for that app.

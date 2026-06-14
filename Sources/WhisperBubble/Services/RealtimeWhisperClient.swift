@@ -69,6 +69,10 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
     }
 
     private func sendSessionUpdate() {
+        send(Self.sessionUpdatePayload(languageCode: languageCode))
+    }
+
+    static func sessionUpdatePayload(languageCode: String?) -> [String: Any] {
         var transcription: [String: Any] = [
             "model": "gpt-realtime-whisper",
             "delay": "low"
@@ -77,7 +81,7 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
             transcription["language"] = languageCode
         }
 
-        let payload: [String: Any] = [
+        return [
             "type": "session.update",
             "session": [
                 "type": "transcription",
@@ -93,7 +97,6 @@ final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
                 ]
             ]
         ]
-        send(payload)
     }
 
     private func send(_ payload: [String: Any]) {

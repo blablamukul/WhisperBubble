@@ -246,6 +246,13 @@ struct MenuView: View {
                     set: { model.setGeminiModelName($0) }
                 )
             )
+            apiKeyField(
+                "API Key",
+                value: Binding(
+                    get: { model.llmSettings.geminiAPIKey },
+                    set: { model.setGeminiAPIKey($0) }
+                )
+            )
 
             HStack(spacing: 8) {
                 healthRow("Test", state: model.llmTestHealth)
@@ -294,6 +301,23 @@ struct MenuView: View {
             TextField("Model", text: value)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
+        }
+    }
+
+    private func apiKeyField(_ title: String, value: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .leading)
+            SecureField("Gemini key", text: value)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+            Button("Clear") {
+                value.wrappedValue = ""
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(value.wrappedValue.isEmpty)
         }
     }
 

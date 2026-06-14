@@ -20,6 +20,7 @@ struct LLMSettings: Equatable {
     var provider: LLMProviderKind
     var azureModelName: String
     var geminiModelName: String
+    var geminiAPIKey: String
 
     static let defaultAzureModelName = "gpt-5.4-nano"
     static let defaultGeminiModelName = "gemini-3.1-flash-lite"
@@ -29,6 +30,7 @@ enum LLMSettingsStore {
     private static let providerKey = "WhisperBubble.llm.provider"
     private static let azureModelKey = "WhisperBubble.llm.azureModel"
     private static let geminiModelKey = "WhisperBubble.llm.geminiModel"
+    private static let geminiAPIKeyAccount = "gemini-api-key"
 
     static func load() -> LLMSettings {
         let defaults = UserDefaults.standard
@@ -44,7 +46,8 @@ enum LLMSettingsStore {
         return LLMSettings(
             provider: provider,
             azureModelName: azureModel,
-            geminiModelName: geminiModel
+            geminiModelName: geminiModel,
+            geminiAPIKey: KeychainSecretStore.string(for: geminiAPIKeyAccount)
         )
     }
 
@@ -53,6 +56,7 @@ enum LLMSettingsStore {
         defaults.set(settings.provider.rawValue, forKey: providerKey)
         defaults.set(settings.azureModelName, forKey: azureModelKey)
         defaults.set(settings.geminiModelName, forKey: geminiModelKey)
+        KeychainSecretStore.setString(settings.geminiAPIKey, for: geminiAPIKeyAccount)
     }
 }
 

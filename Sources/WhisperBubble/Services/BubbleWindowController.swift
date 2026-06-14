@@ -35,7 +35,8 @@ final class BubbleWindowController: BubblePresenting {
         lastAppliedSize = size
         lastAppliedFrame = frame
         window.setFrame(frame, display: true)
-        updateGlassCorner(forHeight: size.height)
+        updateGlassCorner()
+        updateInteractivity(for: model.mode)
         window.orderFrontRegardless()
     }
 
@@ -53,7 +54,7 @@ final class BubbleWindowController: BubblePresenting {
         let root = BubbleView(model: model)
         let hosting = NSHostingView(rootView: root)
         let initialSize = currentBubbleSize()
-        let window = NSWindow(
+        let window = BubblePanel(
             contentRect: CGRect(origin: .zero, size: initialSize),
             styleMask: [.borderless],
             backing: .buffered,
@@ -80,16 +81,17 @@ final class BubbleWindowController: BubblePresenting {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.ignoresMouseEvents = true
+        window.ignoresMouseEvents = model.mode != .editing
+        window.hidesOnDeactivate = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         self.window = window
         return window
     }
 
-    private func updateGlassCorner(forHeight height: CGFloat) {
+    private func updateGlassCorner() {
         if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
-            glass.cornerRadius = height / 2
+            glass.cornerRadius = currentBubbleMetrics().cornerRadius
         }
     }
 
@@ -98,6 +100,12 @@ final class BubbleWindowController: BubblePresenting {
             .combineLatest(model.$mode)
             .sink { [weak self] _, _ in
                 self?.resizeWindowIfNeeded(animated: true)
+            }
+            .store(in: &cancellables)
+
+        model.$mode
+            .sink { [weak self] mode in
+                self?.updateInteractivity(for: mode)
             }
             .store(in: &cancellables)
     }
@@ -118,7 +126,22 @@ final class BubbleWindowController: BubblePresenting {
     }
 
     private func currentBubbleSize() -> CGSize {
-        BubbleLayout.metrics(transcript: model.previewTranscript, mode: model.mode).size
+        currentBubbleMetrics().size
+    }
+
+    private func currentBubbleMetrics() -> BubbleMetrics {
+        BubbleLayout.metrics(transcript: model.previewTranscript, mode: model.mode)
+    }
+
+    private func updateInteractivity(for mode: BubbleMode) {
+        guard let window else { return }
+        let isEditing = mode == .editing
+        window.ignoresMouseEvents = !isEditing
+
+        if isEditing {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     private func positionFrame(for bubbleSize: CGSize) -> CGRect {
@@ -170,7 +193,7 @@ final class BubbleWindowController: BubblePresenting {
     private func apply(frame: CGRect, to window: NSWindow, animated: Bool) {
         guard animated else {
             window.setFrame(frame, display: true)
-            updateGlassCorner(forHeight: frame.height)
+            updateGlassCorner()
             return
         }
 
@@ -179,7 +202,7 @@ final class BubbleWindowController: BubblePresenting {
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
             context.allowsImplicitAnimation = true
             window.animator().setFrame(frame, display: true)
-            updateGlassCorner(forHeight: frame.height)
+            updateGlassCorner()
         }
     }
 
@@ -192,6 +215,11 @@ final class BubbleWindowController: BubblePresenting {
         let mouse = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
     }
+}
+
+private final class BubblePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 private enum BubbleAttachment {
