@@ -21,6 +21,9 @@ WhisperBubble is intentionally small and native.
   final transcript. It also builds compact Accessibility snapshots for form
   filling, associates nearby visible labels with input fields, and can set
   mapped text fields directly when the target app supports settable AX values.
+  Computer-use commands reuse the same bridge with a broader control snapshot
+  and execute local AX actions such as press, focus, value-setting, dropdown
+  selection, key presses, scrolling, and click fallbacks.
 - `Services/LLMDebugTraceStore.swift` writes request/response traces for LLM
   operations under the app support directory so prompt inputs and raw provider
   outputs can be inspected after a run.
@@ -34,7 +37,7 @@ WhisperBubble is intentionally small and native.
   rewrite style hints.
 - `Services/LLMService.swift` runs optional rewrite passes through Azure OpenAI
   or Gemini. It also owns structured JSON planners for last-insert correction
-  and form fill.
+  form fill, and computer-use actions.
 
 ## Realtime API
 
@@ -96,6 +99,8 @@ Last-insert correction and `form bubble` use separate JSON contracts:
 - correction returns `should_revise` and replacement `text`;
 - form fill returns an ordered `fields` array with `field_id`, `label`, and
   `value`.
+- computer use returns a `steps` array with `action`, `control_id`, `label`,
+  `value`, `key`, and `direction`.
 
 Correction requires the command word or a fallback `... bubble` command.
 Revision instructions are sanitized before the LLM call to remove duplicated
@@ -103,12 +108,24 @@ command fragments and voice-control words, and the final model output is guarded
 against a trailing command word.
 
 Form fill always calls the configured LLM with the raw transcript and a compact
-Accessibility field snapshot. The snapshot includes field descriptors plus
+Accessibility field/control snapshot. The snapshot includes descriptors plus
 nearby static text labels so jumbled dictation can map values to fields instead
-of relying on tab order. The Accessibility scanner is web-aware: it traverses
-deeper app trees, follows visible children, rows, and columns, records whether a
-field came from an `AXWebArea`, and prefers page fields over browser toolbar
-fields such as Chrome's address/search bar.
+of relying on tab order. It includes text inputs, dropdowns, combo boxes,
+checkboxes, and radio buttons when exposed. The Accessibility scanner is
+web-aware: it traverses deeper app trees, follows visible children, rows, and
+columns, records whether a field came from an `AXWebArea`, and prefers page
+fields over browser toolbar fields such as Chrome's address/search bar. Mapped
+non-settable form controls use the same local action executor as computer-use
+commands before the older tab-order fallback.
+
+Computer-use commands end with `computer bubble`, `control bubble`, or
+`action bubble`; simple action verbs ending in the command word, such as
+`click submit bubble`, are also routed to app control. The action snapshot
+includes fields plus controls such as buttons, pop-ups, checkboxes, radio
+buttons, links, menu items, rows, cells, and sliders. The planner emits a short
+sequence of semantic actions. Execution prefers AX actions and values first,
+then falls back to center-clicks, pasteboard typing, Return/key events, and
+scroll events when the target app does not expose a richer Accessibility API.
 
 LLM traces are written to:
 

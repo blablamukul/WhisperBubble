@@ -12,6 +12,9 @@ final class AccessibilityBridge {
     private let formSnapshotMaxDepth = 22
     private let formSnapshotMaxVisited = 5_000
     private let formSnapshotTextLimit = 240
+    private let computerUseSnapshotMaxDepth = 24
+    private let computerUseSnapshotMaxVisited = 7_000
+    private let computerUseSnapshotTextLimit = 300
 
     var isTrusted: Bool {
         AXIsProcessTrusted()
@@ -90,24 +93,143 @@ final class AccessibilityBridge {
         let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
         guard mappedAssignments.allSatisfy({ assignment in
             guard let candidate = byID[assignment.fieldID] else { return false }
-            return candidate.isSettable
+            return canSetFormValueDirectly(candidate)
         }) else {
             return false
         }
 
         for assignment in mappedAssignments {
             guard let candidate = byID[assignment.fieldID],
-                  AXUIElementSetAttributeValue(
-                    candidate.element,
-                    kAXValueAttribute as CFString,
-                    assignment.value as CFTypeRef
-                  ) == .success
+                  setTextValue(assignment.value, on: candidate.element)
             else {
                 return false
             }
         }
 
         return true
+    }
+
+    func applyMappedFormAssignmentsWithActions(
+        _ assignments: [FormFillAssignment],
+        candidates: [AccessibleFormFieldCandidate]
+    ) async -> Bool {
+        let mappedAssignments = assignments.filter { $0.fieldID > 0 }
+        guard !mappedAssignments.isEmpty,
+              mappedAssignments.count == assignments.count
+        else {
+            return false
+        }
+
+        let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
+        for assignment in mappedAssignments {
+            guard let candidate = byID[assignment.fieldID] else { return false }
+
+            if canSetFormValueDirectly(candidate),
+               setTextValue(assignment.value, on: candidate.element) {
+                continue
+            }
+
+            let actionCandidate = computerUseCandidate(from: candidate)
+            let didApply: Bool
+            if candidate.role == "AXPopUpButton" || candidate.role == kAXComboBoxRole as String {
+                didApply = await select(assignment.value, in: actionCandidate)
+            } else if candidate.role == kAXCheckBoxRole as String {
+                didApply = applyCheckboxValue(assignment.value, to: actionCandidate)
+            } else if candidate.role == kAXRadioButtonRole as String {
+                didApply = pressOrClick(actionCandidate)
+            } else {
+                didApply = await type(assignment.value, into: actionCandidate)
+            }
+
+            guard didApply else { return false }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+
+        return true
+    }
+
+    func computerUseCandidates(
+        limit: Int = 96,
+        includeApplicationRoot: Bool = false
+    ) -> [AccessibleComputerUseCandidate] {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return [] }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let root = includeApplicationRoot
+            ? appElement
+            : (focusedWindow(in: appElement) ?? focusedElement() ?? appElement)
+        var controls: [AccessibleComputerUseCandidate] = []
+        var textCandidates: [AccessibleTextCandidate] = []
+        var visited = 0
+        var visitedElements = Set<UInt>()
+        var maxDepthSeen = 0
+        var hitLimit = false
+
+        collectComputerUseSnapshot(
+            from: root,
+            depth: 0,
+            isInWebArea: false,
+            isInToolbar: false,
+            visited: &visited,
+            visitedElements: &visitedElements,
+            maxDepthSeen: &maxDepthSeen,
+            hitLimit: &hitLimit,
+            controls: &controls,
+            textCandidates: &textCandidates,
+            controlLimit: limit,
+            textLimit: computerUseSnapshotTextLimit
+        )
+
+        let scopedControls = scopedComputerUseControls(controls)
+        accessibilityLogger.notice(
+            "Computer AX snapshot controls=\(scopedControls.count, privacy: .public) rawControls=\(controls.count, privacy: .public) labels=\(textCandidates.count, privacy: .public) visited=\(visited, privacy: .public) maxDepth=\(maxDepthSeen, privacy: .public) hitLimit=\(hitLimit, privacy: .public)"
+        )
+
+        return scopedControls.map { candidate in
+            AccessibleComputerUseCandidate(
+                id: candidate.id,
+                label: candidate.label,
+                role: candidate.role,
+                valuePreview: candidate.valuePreview,
+                frame: candidate.frame,
+                eventFrame: candidate.eventFrame,
+                associatedLabels: associatedLabels(for: candidate, in: textCandidates),
+                isSettable: candidate.isSettable,
+                actionNames: candidate.actionNames,
+                isInWebArea: candidate.isInWebArea,
+                isInToolbar: candidate.isInToolbar,
+                element: candidate.element
+            )
+        }
+    }
+
+    func performComputerUsePlan(
+        _ steps: [ComputerUseStep],
+        candidates: [AccessibleComputerUseCandidate]
+    ) async -> ComputerUseExecutionResult {
+        guard !steps.isEmpty else {
+            return ComputerUseExecutionResult(attemptedSteps: 0, completedSteps: 0, failedStep: nil)
+        }
+
+        var completedSteps = 0
+        for step in steps {
+            let didPerform = await performComputerUseStep(step, candidates: candidates)
+            guard didPerform else {
+                return ComputerUseExecutionResult(
+                    attemptedSteps: steps.count,
+                    completedSteps: completedSteps,
+                    failedStep: step
+                )
+            }
+            completedSteps += 1
+            try? await Task.sleep(nanoseconds: 140_000_000)
+        }
+
+        return ComputerUseExecutionResult(
+            attemptedSteps: steps.count,
+            completedSteps: completedSteps,
+            failedStep: nil
+        )
     }
 
     private func frame(of element: AXUIElement) -> CGRect? {
@@ -132,6 +254,25 @@ final class AccessibilityBridge {
         }
         let convertedY = desktopFrame.maxY - point.y - size.height
         return CGRect(x: point.x, y: convertedY, width: size.width, height: size.height)
+    }
+
+    private func eventFrame(of element: AXUIElement) -> CGRect? {
+        var positionValue: CFTypeRef?
+        var sizeValue: CFTypeRef?
+
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success,
+              let positionAX = positionValue,
+              let sizeAX = sizeValue
+        else {
+            return nil
+        }
+
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        AXValueGetValue(positionAX as! AXValue, .cgPoint, &point)
+        AXValueGetValue(sizeAX as! AXValue, .cgSize, &size)
+        return CGRect(origin: point, size: size)
     }
 
     func hasFocusedTextTarget() -> Bool {
@@ -283,6 +424,219 @@ final class AccessibilityBridge {
         }
     }
 
+    private func performComputerUseStep(
+        _ step: ComputerUseStep,
+        candidates: [AccessibleComputerUseCandidate]
+    ) async -> Bool {
+        let target = targetCandidate(for: step, candidates: candidates)
+
+        switch step.action {
+        case "click":
+            guard let target else { return false }
+            return pressOrClick(target)
+        case "focus":
+            guard let target else { return false }
+            return focus(target) || clickCenter(of: target)
+        case "type":
+            guard !step.value.isEmpty else { return false }
+            if let target {
+                return await type(step.value, into: target)
+            }
+            return false
+        case "select":
+            guard let target, !step.value.isEmpty else { return false }
+            return await select(step.value, in: target)
+        case "press_key":
+            return postNamedKey(step.key)
+        case "scroll":
+            return postScroll(direction: step.direction)
+        case "check":
+            guard let target else { return false }
+            if boolValue(of: target.element) == true { return true }
+            return pressOrClick(target)
+        case "uncheck":
+            guard let target else { return false }
+            if boolValue(of: target.element) == false { return true }
+            return pressOrClick(target)
+        case "toggle":
+            guard let target else { return false }
+            return pressOrClick(target)
+        default:
+            return false
+        }
+    }
+
+    private func type(_ value: String, into target: AccessibleComputerUseCandidate) async -> Bool {
+        if target.isSettable, setTextValue(value, on: target.element) {
+            return true
+        }
+
+        guard focus(target) || clickCenter(of: target) else { return false }
+        insert(value)
+        try? await Task.sleep(nanoseconds: 180_000_000)
+
+        guard canReadValue(from: target.element) else {
+            return true
+        }
+        return elementValueMatches(target.element, expected: value)
+    }
+
+    private func select(_ value: String, in target: AccessibleComputerUseCandidate) async -> Bool {
+        if target.isSettable,
+           (target.role == kAXComboBoxRole as String || textEntryRoles.contains(target.role)),
+           setTextValue(value, on: target.element) {
+            return true
+        }
+
+        guard showMenuOrPress(target) || focus(target) else { return false }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+
+        let optionCandidates = computerUseCandidates(limit: 128, includeApplicationRoot: true)
+        if let option = bestComputerUseCandidate(
+            for: value,
+            candidates: optionCandidates,
+            excluding: []
+        ) {
+            _ = pressOrClick(option)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if elementValueMatches(target.element, expected: value) {
+                return true
+            }
+        }
+
+        guard showMenuOrPress(target) || focus(target) || clickCenter(of: target) else { return false }
+        try? await Task.sleep(nanoseconds: 90_000_000)
+        await Self.postUnicodeText(value)
+        try? await Task.sleep(nanoseconds: 90_000_000)
+        Self.postReturn()
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        return elementValueMatches(target.element, expected: value)
+    }
+
+    private func applyCheckboxValue(_ value: String, to target: AccessibleComputerUseCandidate) -> Bool {
+        guard let desiredValue = boolIntent(from: value) else {
+            return pressOrClick(target)
+        }
+
+        if boolValue(of: target.element) == desiredValue {
+            return true
+        }
+
+        return pressOrClick(target)
+    }
+
+    private func showMenuOrPress(_ target: AccessibleComputerUseCandidate) -> Bool {
+        if target.actionNames.contains(kAXShowMenuAction as String),
+           AXUIElementPerformAction(target.element, kAXShowMenuAction as CFString) == .success {
+            return true
+        }
+
+        return pressOrClick(target)
+    }
+
+    private func pressOrClick(_ target: AccessibleComputerUseCandidate) -> Bool {
+        if target.actionNames.contains(kAXPressAction as String),
+           AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {
+            return true
+        }
+
+        if AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {
+            return true
+        }
+
+        return clickCenter(of: target)
+    }
+
+    private func clickCenter(of target: AccessibleComputerUseCandidate) -> Bool {
+        guard let eventFrame = target.eventFrame,
+              eventFrame.width > 0,
+              eventFrame.height > 0
+        else {
+            return false
+        }
+
+        Self.postMouseClick(at: CGPoint(x: eventFrame.midX, y: eventFrame.midY))
+        return true
+    }
+
+    private func focus(_ target: AccessibleComputerUseCandidate) -> Bool {
+        if AXUIElementSetAttributeValue(
+            target.element,
+            kAXFocusedAttribute as CFString,
+            kCFBooleanTrue
+        ) == .success {
+            return true
+        }
+
+        let system = AXUIElementCreateSystemWide()
+        return AXUIElementSetAttributeValue(
+            system,
+            kAXFocusedUIElementAttribute as CFString,
+            target.element
+        ) == .success
+    }
+
+    private func postNamedKey(_ key: String) -> Bool {
+        switch key {
+        case "return", "enter":
+            Self.postReturn()
+        case "tab":
+            Self.postTab()
+        case "escape", "esc":
+            Self.postKey(keyCode: 53, flags: [])
+        case "space":
+            Self.postKey(keyCode: 49, flags: [])
+        case "delete", "backspace":
+            Self.postDelete()
+        case "up":
+            Self.postKey(keyCode: 126, flags: [])
+        case "down":
+            Self.postKey(keyCode: 125, flags: [])
+        case "left":
+            Self.postKey(keyCode: 123, flags: [])
+        case "right":
+            Self.postKey(keyCode: 124, flags: [])
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func postScroll(direction: String) -> Bool {
+        let amount: Int32 = 7
+        let vertical: Int32
+        let horizontal: Int32
+
+        switch direction {
+        case "up":
+            vertical = amount
+            horizontal = 0
+        case "down":
+            vertical = -amount
+            horizontal = 0
+        case "left":
+            vertical = 0
+            horizontal = amount
+        case "right":
+            vertical = 0
+            horizontal = -amount
+        default:
+            return false
+        }
+
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let event = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .line,
+            wheelCount: 2,
+            wheel1: vertical,
+            wheel2: horizontal,
+            wheel3: 0
+        )
+        event?.post(tap: .cghidEventTap)
+        return event != nil
+    }
+
     func activateApplication(processIdentifier: pid_t) {
         NSRunningApplication(processIdentifier: processIdentifier)?
             .activate(options: [.activateIgnoringOtherApps])
@@ -341,12 +695,101 @@ final class AccessibilityBridge {
         keyUp?.post(tap: .cghidEventTap)
     }
 
+    private static func postUnicodeText(_ text: String) async {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        for character in text {
+            var utf16 = Array(String(character).utf16)
+            guard !utf16.isEmpty else { continue }
+
+            utf16.withUnsafeMutableBufferPointer { buffer in
+                guard let baseAddress = buffer.baseAddress else { return }
+                let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+                let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+                keyDown?.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
+                keyUp?.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
+                keyDown?.post(tap: .cghidEventTap)
+                keyUp?.post(tap: .cghidEventTap)
+            }
+
+            try? await Task.sleep(nanoseconds: 18_000_000)
+        }
+    }
+
+    private static func postMouseClick(at point: CGPoint) {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let move = CGEvent(
+            mouseEventSource: source,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        )
+        let down = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        )
+        let up = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        )
+        move?.post(tap: .cghidEventTap)
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
+    }
+
     private var textEntryRoles: Set<String> {
         [
             kAXTextAreaRole as String,
             kAXTextFieldRole as String,
             kAXComboBoxRole as String
         ]
+    }
+
+    private func canSetFormValueDirectly(_ candidate: AccessibleFormFieldCandidate) -> Bool {
+        candidate.isSettable
+            && textEntryRoles.contains(candidate.role)
+            && candidate.role != "AXPopUpButton"
+    }
+
+    private func setTextValue(_ value: String, on element: AXUIElement) -> Bool {
+        guard AXUIElementSetAttributeValue(
+            element,
+            kAXValueAttribute as CFString,
+            value as CFTypeRef
+        ) == .success else {
+            return false
+        }
+
+        return elementValueMatches(element, expected: value)
+    }
+
+    private func canReadValue(from element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(
+            element,
+            kAXValueAttribute as CFString,
+            &value
+        ) == .success
+    }
+
+    private func elementValueMatches(_ element: AXUIElement, expected: String) -> Bool {
+        guard let actual = stringAttribute(kAXValueAttribute, of: element) else {
+            return false
+        }
+
+        return normalizedValuePhrase(actual).matchesValue(normalizedValuePhrase(expected))
+    }
+
+    private func normalizedValuePhrase(_ text: String) -> String {
+        let scalars = text.lowercased().unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(scalars)
+            .split(separator: " ")
+            .joined(separator: " ")
     }
 
     private func focusedElement() -> AXUIElement? {
@@ -477,18 +920,127 @@ final class AccessibilityBridge {
         }
     }
 
+    private func collectComputerUseSnapshot(
+        from element: AXUIElement,
+        depth: Int,
+        isInWebArea: Bool,
+        isInToolbar: Bool,
+        visited: inout Int,
+        visitedElements: inout Set<UInt>,
+        maxDepthSeen: inout Int,
+        hitLimit: inout Bool,
+        controls: inout [AccessibleComputerUseCandidate],
+        textCandidates: inout [AccessibleTextCandidate],
+        controlLimit: Int,
+        textLimit: Int
+    ) {
+        guard depth <= computerUseSnapshotMaxDepth else {
+            hitLimit = true
+            return
+        }
+        guard visited < computerUseSnapshotMaxVisited else {
+            hitLimit = true
+            return
+        }
+
+        let elementID = CFHash(element)
+        guard !visitedElements.contains(elementID) else { return }
+        visitedElements.insert(elementID)
+        visited += 1
+        maxDepthSeen = max(maxDepthSeen, depth)
+
+        let elementRole = role(of: element)
+        let currentIsInWebArea = isInWebArea || elementRole == "AXWebArea"
+        let currentIsInToolbar = isInToolbar || elementRole == kAXToolbarRole as String
+
+        if controls.count < controlLimit, isComputerUseControl(element), let role = elementRole {
+            let candidateID = controls.count + 1
+            let valuePreview = stringAttribute(kAXValueAttribute, of: element)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfEmpty
+            var isSettable = DarwinBoolean(false)
+            _ = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
+            let candidateLabel = label(for: element).nilIfEmpty
+                ?? valuePreview
+                ?? role
+
+            controls.append(
+                AccessibleComputerUseCandidate(
+                    id: candidateID,
+                    label: candidateLabel,
+                    role: role,
+                    valuePreview: valuePreview,
+                    frame: frame(of: element),
+                    eventFrame: eventFrame(of: element),
+                    associatedLabels: [],
+                    isSettable: isSettable.boolValue,
+                    actionNames: actionNames(of: element),
+                    isInWebArea: currentIsInWebArea,
+                    isInToolbar: currentIsInToolbar,
+                    element: element
+                )
+            )
+        } else if textCandidates.count < textLimit,
+                  let text = standaloneLabelText(for: element) {
+            textCandidates.append(
+                AccessibleTextCandidate(
+                    text: text,
+                    frame: frame(of: element)
+                )
+            )
+        }
+
+        for child in childElements(of: element) {
+            collectComputerUseSnapshot(
+                from: child,
+                depth: depth + 1,
+                isInWebArea: currentIsInWebArea,
+                isInToolbar: currentIsInToolbar,
+                visited: &visited,
+                visitedElements: &visitedElements,
+                maxDepthSeen: &maxDepthSeen,
+                hitLimit: &hitLimit,
+                controls: &controls,
+                textCandidates: &textCandidates,
+                controlLimit: controlLimit,
+                textLimit: textLimit
+            )
+        }
+    }
+
     private func scopedFormFields(_ fields: [AccessibleFormFieldCandidate]) -> [AccessibleFormFieldCandidate] {
-        let pageFields = fields.filter(\.isInWebArea)
+        let visibleFields = fields.filter { $0.hasUsableFrame }
+        let pageFields = visibleFields.filter(\.isInWebArea)
         if !pageFields.isEmpty {
             return pageFields
         }
 
-        let nonChromeFields = fields.filter { !isLikelyBrowserLocationField($0) }
+        let nonChromeFields = visibleFields.filter { !isLikelyBrowserLocationField($0) }
         let nonToolbarFields = nonChromeFields.filter { !$0.isInToolbar }
         return nonToolbarFields.isEmpty ? nonChromeFields : nonToolbarFields
     }
 
+    private func scopedComputerUseControls(_ controls: [AccessibleComputerUseCandidate]) -> [AccessibleComputerUseCandidate] {
+        let visibleControls = controls.filter { $0.hasUsableFrame }
+        let pageControls = visibleControls.filter(\.isInWebArea)
+        if !pageControls.isEmpty {
+            return pageControls
+        }
+
+        let nonChromeControls = visibleControls.filter { !isLikelyBrowserLocationControl($0) }
+        let nonToolbarControls = nonChromeControls.filter { !$0.isInToolbar }
+        return nonToolbarControls.isEmpty ? nonChromeControls : nonToolbarControls
+    }
+
     private func isLikelyBrowserLocationField(_ candidate: AccessibleFormFieldCandidate) -> Bool {
+        guard candidate.role == kAXTextFieldRole as String else { return false }
+        let label = candidate.label.lowercased()
+        return label.contains("address and search bar")
+            || label.contains("address bar")
+            || label.contains("search or enter address")
+    }
+
+    private func isLikelyBrowserLocationControl(_ candidate: AccessibleComputerUseCandidate) -> Bool {
         guard candidate.role == kAXTextFieldRole as String else { return false }
         let label = candidate.label.lowercased()
         return label.contains("address and search bar")
@@ -549,6 +1101,34 @@ final class AccessibilityBridge {
         .map(\.text)
     }
 
+    private func associatedLabels(
+        for candidate: AccessibleComputerUseCandidate,
+        in labels: [AccessibleTextCandidate]
+    ) -> [String] {
+        guard let controlFrame = candidate.frame else { return [] }
+
+        var seen = Set<String>()
+        return labels.compactMap { label -> (text: String, distance: CGFloat)? in
+            guard let labelFrame = label.frame,
+                  let distance = labelDistance(from: labelFrame, to: controlFrame)
+            else {
+                return nil
+            }
+
+            let normalized = label.text.lowercased()
+            guard normalized != candidate.label.lowercased(),
+                  !seen.contains(normalized)
+            else {
+                return nil
+            }
+            seen.insert(normalized)
+            return (label.text, distance)
+        }
+        .sorted { $0.distance < $1.distance }
+        .prefix(5)
+        .map(\.text)
+    }
+
     private func labelDistance(from labelFrame: CGRect, to fieldFrame: CGRect) -> CGFloat? {
         let verticalCenterDelta = abs(labelFrame.midY - fieldFrame.midY)
         let leftGap = fieldFrame.minX - labelFrame.maxX
@@ -577,6 +1157,10 @@ final class AccessibilityBridge {
             return true
         }
 
+        if formControlRoles.contains(role) {
+            return true
+        }
+
         var isSettable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(
             element,
@@ -587,6 +1171,253 @@ final class AccessibilityBridge {
         }
 
         return isSettable.boolValue && role.lowercased().contains("field")
+    }
+
+    private var formControlRoles: Set<String> {
+        [
+            "AXPopUpButton",
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String
+        ]
+    }
+
+    private func isComputerUseControl(_ element: AXUIElement) -> Bool {
+        guard let role = role(of: element) else { return false }
+        if isFormField(element) {
+            return true
+        }
+
+        if computerUseControlRoles.contains(role) {
+            return true
+        }
+
+        let names = actionNames(of: element)
+        if names.contains(kAXPressAction as String) {
+            return true
+        }
+
+        var isSettable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(
+            element,
+            kAXValueAttribute as CFString,
+            &isSettable
+        ) == .success else {
+            return false
+        }
+
+        let lowercasedRole = role.lowercased()
+        return isSettable.boolValue
+            && !lowercasedRole.contains("window")
+            && !lowercasedRole.contains("group")
+    }
+
+    private var computerUseControlRoles: Set<String> {
+        [
+            kAXButtonRole as String,
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String,
+            kAXComboBoxRole as String,
+            "AXPopUpButton",
+            "AXMenuButton",
+            "AXMenuItem",
+            "AXLink",
+            "AXRow",
+            "AXCell",
+            "AXList",
+            "AXOutline",
+            "AXDisclosureTriangle",
+            "AXSlider",
+            "AXIncrementor"
+        ]
+    }
+
+    private func actionNames(of element: AXUIElement) -> [String] {
+        var namesValue: CFArray?
+        guard AXUIElementCopyActionNames(element, &namesValue) == .success,
+              let namesValue
+        else {
+            return []
+        }
+
+        return (namesValue as? [String]) ?? []
+    }
+
+    private func targetCandidate(
+        for step: ComputerUseStep,
+        candidates: [AccessibleComputerUseCandidate]
+    ) -> AccessibleComputerUseCandidate? {
+        if step.controlID > 0,
+           let candidate = candidates.first(where: { $0.id == step.controlID }) {
+            return candidate
+        }
+
+        if let byLabel = bestComputerUseCandidate(
+            for: step.label,
+            candidates: candidates,
+            excluding: []
+        ) {
+            return byLabel
+        }
+
+        if step.action == "select",
+           let byValue = bestComputerUseCandidate(
+            for: step.value,
+            candidates: candidates,
+            excluding: []
+           ) {
+            return byValue
+        }
+
+        return nil
+    }
+
+    private func bestComputerUseCandidate(
+        for targetText: String,
+        candidates: [AccessibleComputerUseCandidate],
+        excluding usedIDs: Set<Int>
+    ) -> AccessibleComputerUseCandidate? {
+        let scored = candidates
+            .filter { !usedIDs.contains($0.id) }
+            .map { candidate in
+                (candidate: candidate, score: computerUseLabelScore(targetText, candidate: candidate))
+            }
+            .filter { $0.score >= 0.55 }
+            .sorted { lhs, rhs in
+                if lhs.score == rhs.score {
+                    return lhs.candidate.id < rhs.candidate.id
+                }
+                return lhs.score > rhs.score
+            }
+
+        guard let best = scored.first else { return nil }
+        if scored.count > 1, scored[1].score == best.score {
+            return nil
+        }
+        return best.candidate
+    }
+
+    private func computerUseLabelScore(
+        _ targetText: String,
+        candidate: AccessibleComputerUseCandidate
+    ) -> Double {
+        let requestedTokens = normalizedControlTokens(targetText)
+        let candidateText = ([candidate.label, candidate.role] + candidate.associatedLabels)
+            .joined(separator: " ")
+        let candidateTokens = normalizedControlTokens(candidateText)
+        guard !requestedTokens.isEmpty, !candidateTokens.isEmpty else { return 0 }
+
+        let overlap = requestedTokens.intersection(candidateTokens).count
+        var score = Double(overlap) / Double(requestedTokens.count)
+
+        let requestedPhrase = normalizedControlPhrase(targetText)
+        let candidatePhrase = normalizedControlPhrase(candidateText)
+        if !requestedPhrase.isEmpty,
+           !candidatePhrase.isEmpty,
+           (candidatePhrase.contains(requestedPhrase) || requestedPhrase.contains(candidatePhrase)) {
+            score = max(score, 0.95)
+        }
+
+        if let firstNearby = candidate.associatedLabels.first,
+           normalizedControlTokens(firstNearby).isSuperset(of: requestedTokens) {
+            score += 0.25
+        } else if candidate.associatedLabels.contains(where: {
+            normalizedControlTokens($0).isSuperset(of: requestedTokens)
+        }) {
+            score += 0.08
+        }
+
+        if normalizedControlTokens(candidate.label).isSuperset(of: requestedTokens) {
+            score += 0.12
+        }
+
+        return score
+    }
+
+    private func normalizedControlTokens(_ text: String) -> Set<String> {
+        let stopwords: Set<String> = [
+            "button", "field", "text", "input", "value", "required",
+            "optional", "select", "choose", "click", "press", "open",
+            "type", "axbutton", "axtextfield", "axtextarea", "axcombobox",
+            "axpopupbutton", "axmenuitem", "axrow", "axcell", "menu", "item"
+        ]
+
+        return Set(
+            normalizedControlPhrase(text)
+                .split(separator: " ")
+                .map(String.init)
+                .filter { $0.count > 1 && !stopwords.contains($0) }
+        )
+    }
+
+    private func normalizedControlPhrase(_ text: String) -> String {
+        let normalized = text.lowercased()
+            .replacingOccurrences(of: "e-mail", with: "email")
+            .replacingOccurrences(of: "e mail", with: "email")
+        let scalars = normalized.unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(scalars)
+            .split(separator: " ")
+            .joined(separator: " ")
+    }
+
+    private func boolValue(of element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXValueAttribute as CFString,
+            &value
+        ) == .success,
+              let value
+        else {
+            return nil
+        }
+
+        if let bool = value as? Bool {
+            return bool
+        }
+        if let number = value as? NSNumber {
+            return number.boolValue
+        }
+        if let string = value as? String {
+            switch string.lowercased() {
+            case "true", "yes", "1", "on", "checked":
+                return true
+            case "false", "no", "0", "off", "unchecked":
+                return false
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private func boolIntent(from value: String) -> Bool? {
+        switch normalizedControlPhrase(value) {
+        case "true", "yes", "y", "1", "on", "checked", "check", "accept", "agree", "enable", "enabled":
+            return true
+        case "false", "no", "n", "0", "off", "unchecked", "uncheck", "decline", "disable", "disabled":
+            return false
+        default:
+            return nil
+        }
+    }
+
+    private func computerUseCandidate(from candidate: AccessibleFormFieldCandidate) -> AccessibleComputerUseCandidate {
+        AccessibleComputerUseCandidate(
+            id: candidate.id,
+            label: candidate.label,
+            role: candidate.role,
+            valuePreview: candidate.valuePreview,
+            frame: candidate.frame,
+            eventFrame: eventFrame(of: candidate.element),
+            associatedLabels: candidate.associatedLabels,
+            isSettable: candidate.isSettable,
+            actionNames: actionNames(of: candidate.element),
+            isInWebArea: candidate.isInWebArea,
+            isInToolbar: candidate.isInToolbar,
+            element: candidate.element
+        )
     }
 
     private func childElements(of element: AXUIElement) -> [AXUIElement] {
@@ -674,6 +1505,11 @@ struct AccessibleFormFieldCandidate {
     fileprivate let isInToolbar: Bool
     fileprivate let element: AXUIElement
 
+    var hasUsableFrame: Bool {
+        guard let frame else { return true }
+        return frame.width > 0 && frame.height > 0
+    }
+
     var descriptor: FormFieldCandidateDescriptor {
         FormFieldCandidateDescriptor(
             id: id,
@@ -687,6 +1523,47 @@ struct AccessibleFormFieldCandidate {
             isSettable: isSettable
         )
     }
+}
+
+struct AccessibleComputerUseCandidate {
+    let id: Int
+    let label: String
+    let role: String
+    let valuePreview: String?
+    let frame: CGRect?
+    fileprivate let eventFrame: CGRect?
+    let associatedLabels: [String]
+    let isSettable: Bool
+    let actionNames: [String]
+    fileprivate let isInWebArea: Bool
+    fileprivate let isInToolbar: Bool
+    fileprivate let element: AXUIElement
+
+    var hasUsableFrame: Bool {
+        guard let frame else { return true }
+        return frame.width > 0 && frame.height > 0
+    }
+
+    var descriptor: ComputerUseControlDescriptor {
+        ComputerUseControlDescriptor(
+            id: id,
+            label: label,
+            role: role,
+            valuePreview: valuePreview,
+            frameDescription: frame.map {
+                "x:\(Int($0.minX)) y:\(Int($0.minY)) w:\(Int($0.width)) h:\(Int($0.height))"
+            },
+            nearbyText: associatedLabels,
+            isSettable: isSettable,
+            actions: actionNames
+        )
+    }
+}
+
+struct ComputerUseExecutionResult {
+    let attemptedSteps: Int
+    let completedSteps: Int
+    let failedStep: ComputerUseStep?
 }
 
 private struct AccessibleTextCandidate {
@@ -722,5 +1599,12 @@ private struct PasteboardSnapshot {
 private extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+
+    func matchesValue(_ expected: String) -> Bool {
+        guard !isEmpty, !expected.isEmpty else { return false }
+        return self == expected
+            || contains(expected)
+            || expected.contains(self)
     }
 }

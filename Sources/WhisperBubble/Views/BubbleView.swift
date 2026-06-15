@@ -126,6 +126,10 @@ struct BubbleView: View {
             "Cleared"
         case .filledForm:
             "Filled Form"
+        case .controllingApp:
+            "Controlling"
+        case .controlledApp:
+            "Controlled App"
         case .copied:
             "Copied"
         case .copiedRevision:
@@ -171,6 +175,10 @@ struct BubbleView: View {
             return "Field cleared"
         case .filledForm:
             return "Fields filled"
+        case .controllingApp:
+            return "Taking action"
+        case .controlledApp:
+            return "Action complete"
         case .copied:
             return "Ready to paste"
         case .copiedRevision:
@@ -332,6 +340,10 @@ private struct SignalGlyph: View {
             "delete.left"
         case .filledForm:
             "list.bullet.rectangle.portrait"
+        case .controllingApp:
+            "cursorarrow.click.2"
+        case .controlledApp:
+            "cursorarrow.rays"
         case .copied:
             "doc.on.clipboard"
         case .copiedRevision:

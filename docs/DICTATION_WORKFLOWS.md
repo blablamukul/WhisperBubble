@@ -7,15 +7,18 @@ This document explains the dictation behaviors that are not obvious from the UI.
 All speech first becomes a realtime transcript. After the final transcript
 arrives, `DictationCommandParser` routes it in this order:
 
-1. Local commands such as `enter bubble`, `copy bubble`, `next bubble`,
-   `previous field bubble`, and `clear field bubble`.
+1. Undo commands such as `undo last bubble`.
 2. Form fill commands ending in `form bubble`.
-3. Explicit rewrite suffixes such as `polish bubble`, `email bubble`,
+3. Computer-use commands ending in `computer bubble`, `control bubble`,
+   `action bubble`, or simple command-word actions such as `click submit bubble`.
+4. Local commands such as `enter bubble`, `copy bubble`, `next bubble`,
+   `previous field bubble`, and `clear field bubble`.
+5. Explicit rewrite suffixes such as `polish bubble`, `email bubble`,
    `bullets bubble`, and `selection bubble`.
-4. Last-insert correction commands such as `make that shorter bubble`.
-5. A fallback last-insert revision planner for otherwise unrecognized
+6. Last-insert correction commands such as `make that shorter bubble`.
+7. A fallback last-insert revision planner for otherwise unrecognized
    `... bubble` commands when a recent previous insert exists.
-6. Raw insertion.
+8. Raw insertion.
 
 The command word defaults to `bubble` and is user-configurable. Correction
 commands require the command word; a normal next dictation without the command
@@ -114,9 +117,10 @@ Start-to-end flow:
    window. The scanner traverses deeper macOS Accessibility trees, follows
    children, contents, visible children, rows, and columns, and tracks whether a
    candidate came from an `AXWebArea`.
-2. It extracts candidate form fields: id, label/title/placeholder, nearby
-   visible static text, role, value preview, frame, and whether `AXValue` is
-   settable.
+2. It extracts candidate form fields and controls: id, label/title/placeholder,
+   nearby visible static text, role, value preview, frame, and whether `AXValue`
+   is settable. This includes text inputs plus dropdowns, combo boxes,
+   checkboxes, and radio buttons when the app exposes them.
 3. It sends the whole raw transcript, command word, app context, and field
    descriptors to the LLM.
 4. The LLM returns ordered assignments:
@@ -136,17 +140,53 @@ Start-to-end flow:
 6. If every assignment maps confidently to a settable Accessibility field,
    WhisperBubble sets those fields directly. This is the path that supports
    jumbled dictation such as saying email before name.
-7. If the mapping is incomplete, unsupported, or mixed, WhisperBubble falls back
+7. If every assignment maps but some targets are dropdowns, combo boxes,
+   checkboxes, or radio buttons, WhisperBubble uses the local computer-use
+   executor: press/focus/select/type/check through Accessibility, then key or
+   click fallbacks when needed.
+8. If the mapping is incomplete, unsupported, or mixed, WhisperBubble falls back
    to tab-order fill: paste a value, press Tab, paste the next value.
 
 This means jumbled spoken fields work well when the target app exposes usable
-Accessibility labels, nearby static labels, and settable text fields. If the app
-exposes a noisy or unlabeled tree, focus the first field and speak values in the
-form's tab order.
+Accessibility labels, nearby static labels, and settable text fields or controls.
+If the app exposes a noisy or unlabeled tree, focus the first field and speak
+values in the form's tab order.
 
 For browser forms, page fields are preferred over browser toolbar fields. This
 prevents Chrome's address/search bar from becoming the only candidate when the
 webpage exposes real form fields through `AXWebArea`.
+
+## Computer Use
+
+Computer-use commands route speech to an Accessibility action planner instead
+of inserting text. Examples:
+
+```text
+click submit bubble
+select India from country computer bubble
+scroll down computer bubble
+press escape computer bubble
+```
+
+Start-to-end flow:
+
+1. WhisperBubble captures a broader Accessibility snapshot of the focused
+   window. It includes text fields, combo boxes, buttons, pop-up buttons,
+   checkboxes, radio buttons, links, menu items, rows, cells, sliders, frames,
+   nearby labels, value previews, settable state, and supported AX actions.
+2. It sends the raw transcript, command word, app context, and visible control
+   descriptors to the configured LLM.
+3. The LLM returns a short plan with actions such as `click`, `focus`, `type`,
+   `select`, `press_key`, `scroll`, `check`, `uncheck`, or `toggle`.
+4. WhisperBubble executes the plan locally through Accessibility first:
+   `AXPress`, `AXFocused`, `AXValue`, and checkbox value checks. When an app
+   does not expose a semantic action, it falls back to center-clicking the
+   control frame, pasteboard typing, Return, arrow keys, or scroll events.
+
+Dropdown support is best when the target is an `AXComboBox`, `AXPopUpButton`,
+or a web select that exposes its options through Accessibility. If options are
+not exposed after opening, WhisperBubble falls back to typing/pasting the
+requested option and pressing Return.
 
 ## Realtime Language Hints
 

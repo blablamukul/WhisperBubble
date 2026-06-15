@@ -46,6 +46,38 @@ struct FormFillPlan: Equatable {
     let fields: [FormFillAssignment]
 }
 
+struct ComputerUseControlDescriptor: Equatable {
+    let id: Int
+    let label: String
+    let role: String
+    let valuePreview: String?
+    let frameDescription: String?
+    let nearbyText: [String]
+    let isSettable: Bool
+    let actions: [String]
+}
+
+struct ComputerUseRequest: Equatable {
+    let rawTranscript: String
+    let commandWord: String
+    let visibleControls: [ComputerUseControlDescriptor]
+    let appName: String?
+    let bundleIdentifier: String?
+}
+
+struct ComputerUseStep: Equatable {
+    let action: String
+    let controlID: Int
+    let label: String
+    let value: String
+    let key: String
+    let direction: String
+}
+
+struct ComputerUsePlan: Equatable {
+    let steps: [ComputerUseStep]
+}
+
 struct LastInsertRevisionRequest: Equatable {
     let instruction: String
     let previousText: String
@@ -115,6 +147,29 @@ final class LLMService: @unchecked Sendable {
         }
     }
 
+    func planComputerUse(_ request: ComputerUseRequest) async throws -> ComputerUsePlan {
+        switch settings.provider {
+        case .azureOpenAI:
+            return try await AzureOpenAIRewriteClient(
+                config: codexConfig,
+                modelName: settings.azureModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultAzureModelName
+            )
+            .planComputerUse(request)
+        case .gemini:
+            return try await GeminiRewriteClient(
+                modelName: settings.geminiModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultGeminiModelName,
+                apiKey: settings.geminiAPIKey
+            )
+            .planComputerUse(request)
+        }
+    }
+
     func reviseLastInsert(_ request: LastInsertRevisionRequest) async throws -> LastInsertRevisionResponse {
         switch settings.provider {
         case .azureOpenAI:
@@ -164,6 +219,11 @@ private struct AzureOpenAIRewriteClient {
     func planFormFill(_ request: FormFillRequest) async throws -> FormFillPlan {
         let content = try await chatResponseContent(payload: formFillPayload(for: request), operation: "form_fill")
         return try decodeFormFillPlan(from: content)
+    }
+
+    func planComputerUse(_ request: ComputerUseRequest) async throws -> ComputerUsePlan {
+        let content = try await chatResponseContent(payload: computerUsePayload(for: request), operation: "computer_use")
+        return try decodeComputerUsePlan(from: content)
     }
 
     func reviseLastInsert(_ request: LastInsertRevisionRequest) async throws -> LastInsertRevisionResponse {
@@ -303,6 +363,30 @@ private struct AzureOpenAIRewriteClient {
         ]
     }
 
+    private func computerUsePayload(for request: ComputerUseRequest) -> [String: Any] {
+        [
+            "model": modelName,
+            "messages": [
+                [
+                    "role": "system",
+                    "content": computerUseSystemPrompt
+                ],
+                [
+                    "role": "user",
+                    "content": computerUseUserPrompt(for: request)
+                ]
+            ],
+            "response_format": [
+                "type": "json_schema",
+                "json_schema": [
+                    "name": "whisper_bubble_computer_use",
+                    "strict": true,
+                    "schema": computerUseResponseSchema(additionalProperties: false)
+                ]
+            ]
+        ]
+    }
+
     private func lastInsertRevisionPayload(for request: LastInsertRevisionRequest) -> [String: Any] {
         [
             "model": modelName,
@@ -340,6 +424,11 @@ private struct GeminiRewriteClient {
     func planFormFill(_ request: FormFillRequest) async throws -> FormFillPlan {
         let text = try await generateContentText(payload: generateContentPayload(for: request), operation: "form_fill")
         return try decodeFormFillPlan(from: text)
+    }
+
+    func planComputerUse(_ request: ComputerUseRequest) async throws -> ComputerUsePlan {
+        let text = try await generateContentText(payload: generateContentPayload(for: request), operation: "computer_use")
+        return try decodeComputerUsePlan(from: text)
     }
 
     func reviseLastInsert(_ request: LastInsertRevisionRequest) async throws -> LastInsertRevisionResponse {
@@ -479,6 +568,28 @@ private struct GeminiRewriteClient {
         ]
     }
 
+    private func generateContentPayload(for request: ComputerUseRequest) -> [String: Any] {
+        [
+            "systemInstruction": [
+                "parts": [
+                    ["text": computerUseSystemPrompt]
+                ]
+            ],
+            "contents": [
+                [
+                    "role": "user",
+                    "parts": [
+                        ["text": computerUseUserPrompt(for: request)]
+                    ]
+                ]
+            ],
+            "generationConfig": [
+                "responseMimeType": "application/json",
+                "responseSchema": computerUseResponseSchema(additionalProperties: nil)
+            ]
+        ]
+    }
+
     private func generateContentPayload(for request: LastInsertRevisionRequest) -> [String: Any] {
         [
             "systemInstruction": [
@@ -530,7 +641,25 @@ Preserve names, emails, phone numbers, IDs, dates, amounts, punctuation, and dom
 If visible_fields are provided, map each spoken field to the best field_id. Use field_id 0 when no confident visible field match exists.
 Use each field's label, nearby_text, value preview, role, and screen frame to identify it; nearby_text often contains the visible label beside or above an input.
 Prefer mapped field_ids over spoken order, especially when the user dictates fields out of visual order.
+Dropdowns, combo boxes, checkboxes, and radio buttons may be present even when is_settable is false; still map them when the user's field/value is clear.
 Do not invent fields or values. Keep output in the user's intended fill order only when no field_id mapping is available.
+"""
+
+private let computerUseSystemPrompt = """
+You are WhisperBubble's macOS app-control planner. Return JSON only.
+Turn the user's voice command into a small, safe sequence of UI actions for the active app.
+Use visible_controls whenever possible. Match controls by label, nearby_text, role, value preview, frame, and supported actions.
+Use control_id 0 only for global actions such as scrolling or pressing a key when no visible control is required.
+Allowed actions are click, focus, type, select, press_key, scroll, check, uncheck, and toggle.
+For click, focus, check, uncheck, toggle, type, and select, prefer a matching visible control_id.
+For type, put the text to enter in value. For select, put the option/value to choose in value.
+For "select/choose/pick X from Y", return one select step targeting the Y dropdown/combo/list control and value X.
+For "focus/type/write X into Y", target the Y field directly; do not use control_id 0 when a plausible field exists.
+Do not click dropdown options directly unless the menu option is already visible and the user explicitly asked to click that visible option.
+For press_key, key must be one of return, tab, escape, space, delete, up, down, left, or right.
+For scroll, direction must be up, down, left, or right.
+Use empty strings for unused value, key, or direction. Do not invent values or take unrelated actions.
+Keep plans short: usually one step, or two to three steps for focus/type/submit style commands.
 """
 
 private let lastInsertRevisionSystemPrompt = """
@@ -630,6 +759,58 @@ private func formFillUserPrompt(for request: FormFillRequest) -> String {
                 "field_id": "Use the visible field id, or 0 if no confident match exists.",
                 "label": "Canonical field label inferred from the raw transcript.",
                 "value": "Value to put in that field."
+            ]
+        ]
+    ])))
+
+    Return only JSON matching the response schema.
+    """
+}
+
+private func computerUseUserPrompt(for request: ComputerUseRequest) -> String {
+    let visibleControls = request.visibleControls.map { control in
+        [
+            "id": control.id,
+            "label": control.label,
+            "role": control.role,
+            "value_preview": control.valuePreview ?? NSNull(),
+            "frame": control.frameDescription ?? NSNull(),
+            "nearby_text": control.nearbyText,
+            "is_settable": control.isSettable,
+            "actions": control.actions
+        ] as [String: Any]
+    }
+
+    return """
+    # Computer Use Request
+
+    ## Raw Transcript
+    \(markdownFence(language: "text", request.rawTranscript))
+
+    ## Command Word
+    \(markdownFence(language: "text", request.commandWord))
+
+    ## Frontmost App
+    \(markdownFence(language: "json", markdownJSON([
+        "name": jsonNullableString(request.appName),
+        "bundle_identifier": jsonNullableString(request.bundleIdentifier)
+    ])))
+
+    ## Visible Accessibility Controls
+    This JSON array is the exact Accessibility control input captured from the frontmost app and sent to the planner.
+
+    \(markdownFence(language: "json", markdownJSON(visibleControls)))
+
+    ## Output Contract
+    \(markdownFence(language: "json", markdownJSON([
+        "steps": [
+            [
+                "action": "click | focus | type | select | press_key | scroll | check | uncheck | toggle",
+                "control_id": "Use the visible control id, or 0 for global key/scroll actions.",
+                "label": "Short label for the target control or action.",
+                "value": "Text/value/option for type or select, otherwise empty string.",
+                "key": "Key for press_key, otherwise empty string.",
+                "direction": "Direction for scroll, otherwise empty string."
             ]
         ]
     ])))
@@ -784,6 +965,67 @@ private func formFillResponseSchema(additionalProperties: Bool?) -> [String: Any
     return schema
 }
 
+private func computerUseResponseSchema(additionalProperties: Bool?) -> [String: Any] {
+    var stepItem: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "action": [
+                "type": "string",
+                "enum": [
+                    "click",
+                    "focus",
+                    "type",
+                    "select",
+                    "press_key",
+                    "scroll",
+                    "check",
+                    "uncheck",
+                    "toggle"
+                ]
+            ],
+            "control_id": [
+                "type": "integer",
+                "description": "The visible control id to target, or 0 for global key/scroll actions."
+            ],
+            "label": [
+                "type": "string",
+                "description": "Short target label for logs and fallback matching."
+            ],
+            "value": [
+                "type": "string",
+                "description": "Text/value/option for type or select; empty string otherwise."
+            ],
+            "key": [
+                "type": "string",
+                "description": "Key name for press_key; empty string otherwise."
+            ],
+            "direction": [
+                "type": "string",
+                "description": "Scroll direction; empty string otherwise."
+            ]
+        ],
+        "required": ["action", "control_id", "label", "value", "key", "direction"]
+    ]
+    if let additionalProperties {
+        stepItem["additionalProperties"] = additionalProperties
+    }
+
+    var schema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "steps": [
+                "type": "array",
+                "items": stepItem
+            ]
+        ],
+        "required": ["steps"]
+    ]
+    if let additionalProperties {
+        schema["additionalProperties"] = additionalProperties
+    }
+    return schema
+}
+
 private func lastInsertRevisionResponseSchema(additionalProperties: Bool?) -> [String: Any] {
     var schema: [String: Any] = [
         "type": "object",
@@ -860,6 +1102,54 @@ private func decodeFormFillPlan(from text: String) throws -> FormFillPlan {
     }
 
     return FormFillPlan(fields: assignments)
+}
+
+private func decodeComputerUsePlan(from text: String) throws -> ComputerUsePlan {
+    let data = Data(text.utf8)
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let steps = object["steps"] as? [[String: Any]]
+    else {
+        throw LLMServiceError.invalidResponse("The LLM did not return the expected computer-use JSON.")
+    }
+
+    let allowedActions: Set<String> = [
+        "click",
+        "focus",
+        "type",
+        "select",
+        "press_key",
+        "scroll",
+        "check",
+        "uncheck",
+        "toggle"
+    ]
+
+    let planSteps = steps.compactMap { step -> ComputerUseStep? in
+        guard let action = (step["action"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              allowedActions.contains(action)
+        else {
+            return nil
+        }
+
+        return ComputerUseStep(
+            action: action,
+            controlID: step["control_id"] as? Int ?? 0,
+            label: (step["label"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            value: (step["value"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            key: (step["key"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? "",
+            direction: (step["direction"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+        )
+    }
+
+    return ComputerUsePlan(steps: planSteps)
 }
 
 private func decodeLastInsertRevisionResponse(from text: String) throws -> LastInsertRevisionResponse {

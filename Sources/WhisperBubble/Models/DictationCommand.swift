@@ -8,6 +8,7 @@ enum DictationAction: Equatable {
     case moveToPreviousField
     case clearField
     case fillFormFields
+    case controlApp
     case copyOnly
     case cancelToClipboard
     case undoLastInsert
@@ -26,6 +27,8 @@ enum DictationAction: Equatable {
             "Cleared"
         case .fillFormFields:
             "Filled Form"
+        case .controlApp:
+            "Controlled App"
         case .copyOnly:
             "Copied"
         case .cancelToClipboard:
@@ -74,6 +77,31 @@ enum DictationCommandParser {
                 action: .fillFormFields,
                 usedCommand: true
             )
+        }
+
+        let computerUseSuffixes = [
+            ["computer", token],
+            ["control", token],
+            ["action", token],
+            ["act", token]
+        ]
+        for suffix in computerUseSuffixes where hasSuffix(suffix, in: trimmed) {
+            return result(
+                text: removingSuffix(suffix.count, from: trimmed),
+                action: .controlApp,
+                usedCommand: true
+            )
+        }
+
+        if hasSuffix([token], in: trimmed), normalizedWords(in: trimmed).count > 1 {
+            let textWithoutToken = removingSuffix(1, from: trimmed)
+            if looksLikeComputerUseInstruction(textWithoutToken) {
+                return result(
+                    text: textWithoutToken,
+                    action: .controlApp,
+                    usedCommand: true
+                )
+            }
         }
 
         let commandPatterns: [([String], DictationAction)] = [
@@ -194,6 +222,26 @@ enum DictationCommandParser {
             || words.contains("previous")
             || words.contains("it")
             || words.contains("one")
+    }
+
+    static func looksLikeComputerUseInstruction(_ text: String) -> Bool {
+        let words = normalizedWords(in: text)
+        guard let first = words.first else { return false }
+
+        let leadingVerbs: Set<String> = [
+            "click", "press", "tap", "select", "choose", "open", "close",
+            "focus", "scroll", "check", "uncheck", "toggle", "type",
+            "fill", "set", "pick"
+        ]
+        if leadingVerbs.contains(first) {
+            return true
+        }
+
+        if first == "go", words.dropFirst().first == "to" {
+            return true
+        }
+
+        return false
     }
 
     static func sanitizeRevisionInstruction(_ text: String, commandWord: String) -> String {

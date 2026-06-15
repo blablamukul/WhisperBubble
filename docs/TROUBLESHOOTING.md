@@ -95,11 +95,13 @@ in the menu.
 
 `form bubble` asks the LLM to map the raw transcript to visible Accessibility
 fields. Direct mapped fill works when every returned field maps to a settable AX
-text field. WhisperBubble sends the LLM each field's own Accessibility label and
-nearby visible static labels, then runs a deterministic local label match for
-any returned `field_id: 0`. Browser page fields exposed through `AXWebArea` are
-preferred over browser toolbar fields such as Chrome's address/search bar.
-Otherwise WhisperBubble falls back to tab-order fill.
+text field. Mapped dropdowns, combo boxes, checkboxes, and radio buttons use the
+local computer-use executor before tab-order fallback. WhisperBubble sends the
+LLM each field's own Accessibility label and nearby visible static labels, then
+runs a deterministic local label match for any returned `field_id: 0`. Browser
+page fields exposed through `AXWebArea` are preferred over browser toolbar
+fields such as Chrome's address/search bar. Otherwise WhisperBubble falls back
+to tab-order fill.
 
 Use command logs to see the path:
 
@@ -121,3 +123,32 @@ field descriptors sent to the LLM are in the newest trace file under:
 If the trace only shows browser chrome instead of page fields, focus the first
 field and try again. If the app still does not expose page fields, speak values
 in tab order for that app.
+
+## Computer Use Does Not Click Or Select The Right Control
+
+Computer-use commands such as `click submit bubble` and
+`select India from country computer bubble` use the same Accessibility grant,
+but they capture a broader control snapshot than `form bubble`. WhisperBubble
+asks the configured LLM for a short plan, then executes it locally with AX
+press/focus/value actions before falling back to center-clicks, pasteboard
+typing, key presses, and scroll events.
+
+Use logs to see whether planning or execution failed:
+
+```bash
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Commands"'
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Accessibility"'
+```
+
+The Accessibility line `Computer AX snapshot ...` shows how many controls and
+labels were visible. The newest trace under this folder shows the exact control
+descriptors sent to the LLM:
+
+```text
+~/Library/Application Support/com.mukul.WhisperBubble/LLMTraces
+```
+
+Dropdowns work best when the app exposes an `AXComboBox`, `AXPopUpButton`, web
+select, or menu item labels after opening. If the target app hides those details,
+try a more explicit command like `open country computer bubble`, then
+`select India computer bubble`.

@@ -21,6 +21,8 @@ enum BubbleMode: Equatable {
     case previousField
     case cleared
     case filledForm
+    case controllingApp
+    case controlledApp
     case copied
     case copiedRevision
     case cancelled
@@ -54,6 +56,10 @@ enum BubbleMode: Equatable {
             "Cleared"
         case .filledForm:
             "Filled Form"
+        case .controllingApp:
+            "Controlling"
+        case .controlledApp:
+            "Controlled App"
         case .copied:
             "Copied"
         case .copiedRevision:
@@ -536,11 +542,11 @@ final class WhisperBubbleModel: ObservableObject {
 
             if command.action == .fillFormFields {
                 let candidates = accessibilityBridge.formFieldCandidates()
-                commandLogger.notice("Form fill calling LLM transcriptChars=\(cleanText.count, privacy: .public) candidates=\(candidates.count, privacy: .public)")
+                commandLogger.notice("Form fill calling LLM transcriptChars=\(command.text.count, privacy: .public) candidates=\(candidates.count, privacy: .public)")
                 let plan = try await LLMService(settings: llmSettings, codexConfig: config)
                     .planFormFill(
                         FormFillRequest(
-                            rawTranscript: cleanText,
+                            rawTranscript: command.text,
                             commandWord: commandWord,
                             visibleFields: candidates.map(\.descriptor),
                             appName: pendingAppContext?.name,
@@ -557,7 +563,63 @@ final class WhisperBubbleModel: ObservableObject {
                     .map { "\($0.label): \($0.value)" }
                     .joined(separator: "\n")
                 setTranscript(preview, animated: true)
-                performFormFill(plan.fields, candidates: candidates)
+                await performFormFill(plan.fields, candidates: candidates)
+                realtimeClient?.disconnect()
+                realtimeClient = nil
+                scheduleClose(after: 1.1)
+                return
+            }
+
+            if command.action == .controlApp {
+                let candidates = accessibilityBridge.computerUseCandidates()
+                let controlDescriptors = candidates.map(\.descriptor)
+                commandLogger.notice("Computer use calling LLM transcriptChars=\(command.text.count, privacy: .public) controls=\(candidates.count, privacy: .public)")
+                let plan = try await LLMService(settings: llmSettings, codexConfig: config)
+                    .planComputerUse(
+                        ComputerUseRequest(
+                            rawTranscript: command.text,
+                            commandWord: commandWord,
+                            visibleControls: controlDescriptors,
+                            appName: pendingAppContext?.name,
+                            bundleIdentifier: pendingAppContext?.bundleIdentifier
+                        )
+                    )
+                let repairedSteps = ComputerUsePlanRepair.repairedSteps(
+                    for: plan.steps,
+                    rawTranscript: command.text,
+                    visibleControls: controlDescriptors
+                )
+                if repairedSteps != plan.steps {
+                    commandLogger.notice(
+                        "Computer use repaired plan originalSteps=\(plan.steps.count, privacy: .public) repairedSteps=\(repairedSteps.count, privacy: .public)"
+                    )
+                }
+                commandLogger.notice("Computer use LLM returned steps=\(repairedSteps.count, privacy: .public)")
+
+                guard !repairedSteps.isEmpty else {
+                    fail("No app action found.")
+                    return
+                }
+
+                let preview = repairedSteps
+                    .map(Self.computerUsePreviewLine)
+                    .joined(separator: "\n")
+                setTranscript(preview, animated: true)
+                mode = .controllingApp
+                let result = await accessibilityBridge.performComputerUsePlan(
+                    repairedSteps,
+                    candidates: candidates
+                )
+                commandLogger.notice(
+                    "Computer use executed completed=\(result.completedSteps, privacy: .public) attempted=\(result.attemptedSteps, privacy: .public) failedAction=\(result.failedStep?.action ?? "", privacy: .public)"
+                )
+
+                guard result.failedStep == nil else {
+                    fail("Could not complete app action.")
+                    return
+                }
+
+                mode = .controlledApp
                 realtimeClient?.disconnect()
                 realtimeClient = nil
                 scheduleClose(after: 1.1)
@@ -733,7 +795,7 @@ final class WhisperBubbleModel: ObservableObject {
         case .insert, .insertAndSubmit, .insertAndAdvanceField:
             return true
         case .moveToNextField, .moveToPreviousField, .clearField, .fillFormFields,
-             .copyOnly, .cancelToClipboard, .undoLastInsert:
+             .controlApp, .copyOnly, .cancelToClipboard, .undoLastInsert:
             return false
         }
     }
@@ -960,6 +1022,8 @@ final class WhisperBubbleModel: ObservableObject {
             mode = .cleared
         case .fillFormFields:
             mode = .filledForm
+        case .controlApp:
+            mode = .controlledApp
         case .copyOnly:
             accessibilityBridge.copyToClipboard(text)
             mode = .copied
@@ -975,7 +1039,7 @@ final class WhisperBubbleModel: ObservableObject {
     private func performFormFill(
         _ fields: [FormFillAssignment],
         candidates: [AccessibleFormFieldCandidate]
-    ) {
+    ) async {
         let resolvedFields = resolveFormAssignments(fields, candidates: candidates)
         let mappedCount = resolvedFields.filter { $0.fieldID > 0 }.count
         commandLogger.notice(
@@ -984,6 +1048,12 @@ final class WhisperBubbleModel: ObservableObject {
 
         if accessibilityBridge.applyMappedFormAssignments(resolvedFields, candidates: candidates) {
             commandLogger.notice("Form fill applied mapped AX assignments count=\(resolvedFields.count, privacy: .public)")
+            mode = .filledForm
+            return
+        }
+
+        if await accessibilityBridge.applyMappedFormAssignmentsWithActions(resolvedFields, candidates: candidates) {
+            commandLogger.notice("Form fill applied AX action assignments count=\(resolvedFields.count, privacy: .public)")
             mode = .filledForm
             return
         }
@@ -1004,14 +1074,14 @@ final class WhisperBubbleModel: ObservableObject {
 
         return fields.map { assignment in
             if let candidate = candidateByID[assignment.fieldID],
-               candidate.isSettable,
+               canFillFormCandidate(candidate),
                !usedIDs.contains(candidate.id) {
                 usedIDs.insert(candidate.id)
                 return assignment
             }
 
             if let candidate = bestCandidate(for: assignment.label, candidates: candidates, excluding: usedIDs),
-               candidate.isSettable {
+               canFillFormCandidate(candidate) {
                 usedIDs.insert(candidate.id)
                 return FormFillAssignment(
                     fieldID: candidate.id,
@@ -1026,6 +1096,14 @@ final class WhisperBubbleModel: ObservableObject {
                 value: assignment.value
             )
         }
+    }
+
+    private func canFillFormCandidate(_ candidate: AccessibleFormFieldCandidate) -> Bool {
+        candidate.isSettable
+            || candidate.role == "AXPopUpButton"
+            || candidate.role == "AXComboBox"
+            || candidate.role == "AXCheckBox"
+            || candidate.role == "AXRadioButton"
     }
 
     private func bestCandidate(
@@ -1070,6 +1148,22 @@ final class WhisperBubbleModel: ObservableObject {
             score = max(score, 0.95)
         }
 
+        if let firstNearby = candidate.associatedLabels.first,
+           normalizedFieldTokens(firstNearby).isSuperset(of: requestedTokens) {
+            score += 0.25
+        } else if candidate.associatedLabels.contains(where: {
+            normalizedFieldTokens($0).isSuperset(of: requestedTokens)
+        }) {
+            score += 0.08
+        }
+
+        if candidate.role == "AXPopUpButton" || candidate.role == "AXComboBox" {
+            let valueTokens = normalizedFieldTokens(candidate.valuePreview ?? "")
+            if !valueTokens.isDisjoint(with: requestedTokens) {
+                score += 0.12
+            }
+        }
+
         return score
     }
 
@@ -1077,7 +1171,7 @@ final class WhisperBubbleModel: ObservableObject {
         let stopwords: Set<String> = [
             "field", "text", "input", "value", "required", "optional",
             "enter", "type", "axtextfield", "axtextarea", "axcombobox",
-            "combo", "box"
+            "axpopupbutton", "dropdown", "drop", "down", "combo", "box"
         ]
 
         return Set(
@@ -1123,6 +1217,33 @@ final class WhisperBubbleModel: ObservableObject {
         guard normalized.count > 28 else { return normalized.isEmpty ? "OK" : normalized }
         return String(normalized.prefix(25)) + "..."
     }
+
+    private static func computerUsePreviewLine(_ step: ComputerUseStep) -> String {
+        switch step.action {
+        case "click":
+            return "Click \(step.label.nilIfEmpty ?? "control")"
+        case "focus":
+            return "Focus \(step.label.nilIfEmpty ?? "control")"
+        case "type":
+            let label = step.label.nilIfEmpty ?? "field"
+            return "Type into \(label)"
+        case "select":
+            let label = step.label.nilIfEmpty ?? "control"
+            return step.value.isEmpty ? "Select \(label)" : "Select \(step.value) in \(label)"
+        case "press_key":
+            return "Press \(step.key.nilIfEmpty ?? "key")"
+        case "scroll":
+            return "Scroll \(step.direction.nilIfEmpty ?? "view")"
+        case "check":
+            return "Check \(step.label.nilIfEmpty ?? "control")"
+        case "uncheck":
+            return "Uncheck \(step.label.nilIfEmpty ?? "control")"
+        case "toggle":
+            return "Toggle \(step.label.nilIfEmpty ?? "control")"
+        default:
+            return step.label.nilIfEmpty ?? step.action
+        }
+    }
 }
 
 private extension DictationAction {
@@ -1130,9 +1251,15 @@ private extension DictationAction {
         switch self {
         case .insertAndAdvanceField, .moveToNextField, .moveToPreviousField, .clearField:
             true
-        case .insert, .insertAndSubmit, .fillFormFields, .copyOnly, .cancelToClipboard, .undoLastInsert:
+        case .insert, .insertAndSubmit, .fillFormFields, .controlApp, .copyOnly, .cancelToClipboard, .undoLastInsert:
             false
         }
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }
 

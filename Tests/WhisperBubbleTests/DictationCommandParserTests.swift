@@ -201,4 +201,29 @@ final class DictationCommandParserTests: XCTestCase {
         XCTAssertEqual(result.action, .fillFormFields)
         XCTAssertEqual(result.text, "name John Smith email john@example.com company Acme notes called twice")
     }
+
+    func testExplicitComputerCommandRoutesToAppControlPlanner() {
+        let result = DictationCommandParser.parse(
+            "select India from country computer bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "select India from country")
+        XCTAssertTrue(result.usedCommand)
+        XCTAssertFalse(result.allowsLastInsertRevisionFallback)
+    }
+
+    func testActionVerbWithCommandWordRoutesToAppControlPlanner() {
+        let result = DictationCommandParser.parse(
+            "click submit bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "click submit")
+        XCTAssertTrue(result.usedCommand)
+    }
 }

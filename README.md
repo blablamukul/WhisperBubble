@@ -47,8 +47,8 @@ Common development commands:
 ## Permissions
 
 macOS will ask for microphone permission. The app also needs Accessibility
-permission so it can detect the focused text field and paste the transcript into
-other apps.
+permission so it can detect the focused target, paste dictated text, fill forms,
+and perform explicit app-control commands in other apps.
 
 The menu includes live checks for the proxy, microphone, Accessibility grant,
 and current focused input target. It also includes a native Launch at Login
@@ -78,6 +78,12 @@ name John email j@example.com form bubble
                                 -> parse with LLM, then fill mapped fields or tab order
 email j@example.com name John form bubble
                                 -> fills by field labels when the app exposes them
+name John country India form bubble
+                                -> fills text fields and mapped dropdown controls
+click submit bubble             -> click a visible control in the active app
+select India from country computer bubble
+                                -> choose a dropdown/combo option through Accessibility
+scroll down computer bubble     -> scroll the active app
 make that shorter bubble        -> revise the last safe insert
 replace Friday with Thursday bubble
                                 -> locally patch the last safe insert when possible
