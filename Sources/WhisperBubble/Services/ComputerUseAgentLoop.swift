@@ -42,14 +42,37 @@ struct ComputerUseAgentInput: Equatable {
     let rawTranscript: String
     let commandWord: String
     let appContext: AppContext?
+    let goalState: ComputerUseGoalState
+
+    init(
+        rawTranscript: String,
+        commandWord: String,
+        appContext: AppContext?,
+        goalState: ComputerUseGoalState? = nil
+    ) {
+        self.rawTranscript = rawTranscript
+        self.commandWord = commandWord
+        self.appContext = appContext
+        self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: rawTranscript)
+    }
 }
 
 struct ComputerUseLoopConfiguration: Equatable {
     var maxTurns: Int = 8
     var maxActionCount: Int = 30
     var timeoutSeconds: TimeInterval = 90
+    var allowsHighRiskActionsWithoutApproval = false
 
     static let `default` = ComputerUseLoopConfiguration()
+
+    static func agentRun(fullAccess: Bool) -> ComputerUseLoopConfiguration {
+        ComputerUseLoopConfiguration(
+            maxTurns: fullAccess ? 14 : 10,
+            maxActionCount: fullAccess ? 60 : 40,
+            timeoutSeconds: fullAccess ? 180 : 120,
+            allowsHighRiskActionsWithoutApproval: fullAccess
+        )
+    }
 }
 
 enum ComputerUseLoopEvent: Equatable {
@@ -712,6 +735,7 @@ struct ComputerUseObservation: Equatable {
 
 struct ComputerUseAgentProviderRequest: Equatable {
     let goal: String
+    let goalState: ComputerUseGoalState
     let commandWord: String
     let turnIndex: Int
     let maxTurns: Int
@@ -719,9 +743,30 @@ struct ComputerUseAgentProviderRequest: Equatable {
     let observation: ComputerUseObservation
     let previousActionResult: ComputerUseActionExecutionBatch?
 
+    init(
+        goal: String,
+        goalState: ComputerUseGoalState? = nil,
+        commandWord: String,
+        turnIndex: Int,
+        maxTurns: Int,
+        appContext: AppContext?,
+        observation: ComputerUseObservation,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) {
+        self.goal = goal
+        self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: goal)
+        self.commandWord = commandWord
+        self.turnIndex = turnIndex
+        self.maxTurns = maxTurns
+        self.appContext = appContext
+        self.observation = observation
+        self.previousActionResult = previousActionResult
+    }
+
     func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
         [
             "goal": goal,
+            "goal_state": goalState.dictionaryValue(observation: observation),
             "command_word": commandWord,
             "turn_index": turnIndex,
             "max_turns": maxTurns,
@@ -920,6 +965,7 @@ final class ComputerUseAgentLoop {
 
             let request = ComputerUseAgentProviderRequest(
                 goal: state.input.rawTranscript,
+                goalState: state.input.goalState,
                 commandWord: state.input.commandWord,
                 turnIndex: state.turnIndex,
                 maxTurns: state.configuration.maxTurns,
@@ -963,7 +1009,9 @@ final class ComputerUseAgentLoop {
             case .askUser:
                 return .askUser(decision.question.nilIfBlank ?? decision.reason.nilIfBlank ?? "More information is needed.")
             case .actions:
-                let actions = decision.actions.compactMap { $0.normalized() }
+                let actions = ComputerUseActionSequencer.targetedKeyPresses(
+                    in: decision.actions.compactMap { $0.normalized() }
+                )
                 guard !actions.isEmpty else {
                     return .failed("The provider returned no executable actions.")
                 }
@@ -973,7 +1021,7 @@ final class ComputerUseAgentLoop {
                 }
 
                 let risk = ComputerUseRiskPolicy.risk(for: actions, decisionText: decision.reason)
-                if risk == .high {
+                if risk == .high && !state.configuration.allowsHighRiskActionsWithoutApproval {
                     let approval = PendingComputerUseAgentApproval(
                         state: state,
                         actions: actions,
@@ -991,6 +1039,18 @@ final class ComputerUseAgentLoop {
                         ]
                     )
                     return .approvalRequired(approval)
+                }
+                if risk == .high {
+                    ComputerUseTraceStore.writeTurn(
+                        traceID: state.traceID,
+                        turn: state.turnIndex,
+                        stage: "approval_skipped",
+                        payload: [
+                            "risk": risk.rawValue,
+                            "reason": "full_access",
+                            "actions": actions.map { $0.dictionaryValue() }
+                        ]
+                    )
                 }
 
                 let executionResult = await execute(
@@ -1036,6 +1096,49 @@ final class ComputerUseAgentLoop {
             return .failed("Could not complete: \(failedAction.previewLine)")
         }
         return nil
+    }
+}
+
+enum ComputerUseActionSequencer {
+    static func targetedKeyPresses(in actions: [ComputerUseAgentAction]) -> [ComputerUseAgentAction] {
+        var lastKeyboardTargetID = 0
+        var lastKeyboardTargetLabel = ""
+
+        return actions.map { action in
+            var copy = action
+            if shouldRememberKeyboardTarget(action) {
+                lastKeyboardTargetID = action.elementID
+                lastKeyboardTargetLabel = action.label
+            } else if shouldInheritKeyboardTarget(action),
+                      action.elementID == 0,
+                      lastKeyboardTargetID != 0 {
+                copy.elementID = lastKeyboardTargetID
+                if copy.label.nilIfBlank == nil {
+                    copy.label = lastKeyboardTargetLabel
+                }
+            }
+            return copy
+        }
+    }
+
+    private static func shouldRememberKeyboardTarget(_ action: ComputerUseAgentAction) -> Bool {
+        guard action.elementID != 0 else { return false }
+        switch action.normalizedAction {
+        case "focus", "type", "set_value", "select":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func shouldInheritKeyboardTarget(_ action: ComputerUseAgentAction) -> Bool {
+        guard action.normalizedAction == "press_key" else { return false }
+        switch action.key {
+        case "return", "enter", "tab":
+            return true
+        default:
+            return false
+        }
     }
 }
 

@@ -156,7 +156,8 @@ The loop is:
 1. capture observation: full Accessibility tree, filtered executable controls,
    focused/window/app context, visible text, diff metadata, previous action
    result, and screenshot;
-2. send one provider turn through the generic JSON adapter;
+2. derive a lightweight `goal_state` with generic constraints such as route and
+   relative date, then send one provider turn through the generic JSON adapter;
 3. execute returned actions locally;
 4. observe again until `done`, `ask_user`, `failed`, approval, cancellation,
    max turns, max actions, or timeout.
@@ -170,9 +171,11 @@ under the same local executor and risk checks.
 
 High-risk computer-use actions such as submit, send, delete, purchase, pay, or
 book show an interactive approval state in the same native floating bubble
-before execution. The floating bubble remains clear Liquid Glass on macOS 26
-via the `NSGlassEffectView` host; approval and review modes only make the same
-panel interactive.
+before execution unless Computer Use Full Access is enabled. The floating bubble
+remains clear Liquid Glass on macOS 26 via the `NSGlassEffectView` host;
+approval and review modes only make the same panel interactive. While the
+agent loop runs, the bubble shows the stage, step count, access mode, current
+action, and goal summary so the user can see what the loop is doing.
 
 LLM traces are written to:
 
@@ -198,10 +201,13 @@ Known computer-use limitations:
 
 - web apps can expose only browser chrome through Accessibility, so the loop may
   need screenshot-coordinate actions rather than semantic element ids;
+- canvas-heavy and custom Electron views may have the same limitation unless a
+  future app-specific or browser/DOM adapter supplies richer semantics;
 - screenshots are only attached to providers when they fit the inline image
   budget;
-- irreversible actions still require user approval, so booking/payment flows
-  should pause before final confirmation;
+- irreversible actions still require user approval by default, so
+  booking/payment flows should pause before final confirmation unless Computer
+  Use Full Access is enabled;
 - the OpenAI-native computer-use tool backend is not implemented yet, but the
   provider protocol keeps that adapter boundary open.
 

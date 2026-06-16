@@ -101,6 +101,32 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(observer.captureCount, 2)
     }
 
+    func testFullAccessExecutesHighRiskActionWithoutApprovalPause() async {
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(),
+            Self.observation(focusedElementID: 2)
+        ])
+        let riskyAction = ComputerUseAgentAction(action: "click", elementID: 9, label: "Confirm booking")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [riskyAction], summary: "", question: "", reason: "Confirm"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Booked", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let result = await loop.start(input: Self.input("book a flight to Delhi next Friday agent bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Booked")
+        XCTAssertEqual(executor.executedActions, [[riskyAction]])
+        XCTAssertEqual(observer.captureCount, 2)
+    }
+
     func testAskUserAndFailedProviderDecisionsStopWithoutExecuting() async {
         let askObserver = FakeComputerUseObserver(observations: [Self.observation()])
         let askProvider = FakeComputerUseProvider(decisions: [
@@ -274,6 +300,40 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         )
     }
 
+    func testProviderRequestIncludesGoalState() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 16)))
+        let goalState = ComputerUseGoalState(
+            rawTranscript: "book a flight from Pune to Delhi for next Friday agent bubble",
+            now: now,
+            calendar: calendar
+        )
+        let request = ComputerUseAgentProviderRequest(
+            goal: "book a flight from Pune to Delhi for next Friday agent bubble",
+            goalState: goalState,
+            commandWord: "bubble",
+            turnIndex: 0,
+            maxTurns: 10,
+            appContext: AppContext(
+                name: "Chrome",
+                bundleIdentifier: "com.google.Chrome",
+                processIdentifier: nil
+            ),
+            observation: Self.observation(),
+            previousActionResult: nil
+        )
+
+        let dictionary = request.dictionaryValue(includeScreenshotData: false)
+        let goalStateDictionary = try XCTUnwrap(dictionary["goal_state"] as? [String: Any])
+        let constraints = try XCTUnwrap(goalStateDictionary["constraints"] as? [[String: Any]])
+
+        XCTAssertEqual(goalStateDictionary["task_type"] as? String, "flight_search")
+        XCTAssertTrue(constraints.contains { $0["name"] as? String == "origin" && $0["value"] as? String == "Pune" })
+        XCTAssertTrue(constraints.contains { $0["name"] as? String == "destination" && $0["value"] as? String == "Delhi" })
+        XCTAssertTrue(constraints.contains { $0["name"] as? String == "date" && $0["value"] as? String == "2026-06-19" })
+    }
+
     func testGeminiComputerUseAgentInputAttachesScreenshotAsInlineDataPart() {
         let request = Self.providerRequestWithScreenshot(base64Data: "xyz789")
 
@@ -302,6 +362,23 @@ final class ComputerUseAgentLoopTests: XCTestCase {
                 .normalized()?.action,
             "double_click"
         )
+    }
+
+    func testActionSequencerTargetsSubmitKeyToPreviousKeyboardField() {
+        let actions = [
+            ComputerUseAgentAction(
+                action: "type",
+                elementID: 13,
+                label: "Address and search bar",
+                text: "https://www.google.com/travel/flights"
+            ),
+            ComputerUseAgentAction(action: "press_key", key: "return")
+        ]
+
+        let sequenced = ComputerUseActionSequencer.targetedKeyPresses(in: actions)
+
+        XCTAssertEqual(sequenced[1].elementID, 13)
+        XCTAssertEqual(sequenced[1].label, "Address and search bar")
     }
 
     func testStableElementIDRegistryKeepsIDsWithinLoop() {

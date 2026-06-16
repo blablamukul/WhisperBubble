@@ -15,16 +15,23 @@ Computer-use commands are routed by `IntentRouter` and then handled by
 Each loop turn:
 
 1. Captures an observation from `AccessibilityBridge`.
-2. Sends the goal, app context, observation, and previous action result to the
-   configured computer-use provider.
+2. Extracts a lightweight `goal_state` from the spoken goal and sends it with
+   the app context, observation, and previous action result to the configured
+   computer-use provider.
 3. Receives one provider-neutral decision: `actions`, `ask_user`, `done`, or
    `failed`.
 4. Checks risk before execution.
 5. Executes local actions through Accessibility first, with event fallbacks.
 6. Captures the next observation and repeats.
 
-The default loop guardrails are eight turns, thirty actions, and ninety seconds.
-High-risk action turns pause in the native approval bubble before execution.
+The base loop guardrails are eight turns, thirty actions, and ninety seconds.
+Agent voice runs use a larger budget: ten turns, forty actions, and 120 seconds;
+Computer Use Full Access increases that to fourteen turns, sixty actions, and
+180 seconds. High-risk action turns pause in the native approval bubble before
+execution unless Computer Use Full Access is enabled in the app menu.
+
+The floating bubble shows the current stage, step count, access mode, current
+action preview, and goal summary while the loop is running.
 
 ## Observation Contract
 
@@ -42,6 +49,24 @@ An observation includes:
 Screenshots are runtime context and trace artifacts. They are not a visual QA
 requirement; normal verification should stay non-visual unless the user
 explicitly asks otherwise.
+
+Only one screenshot is captured per observation turn. The provider can request
+`observe` or `screenshot`, but those actions intentionally hand control back to
+the loop so the next turn sees a fresh observation instead of repeatedly acting
+from stale pixels.
+
+## Goal State
+
+`ComputerUseGoalState` extracts generic, site-agnostic constraints from the
+spoken goal. Today it recognizes simple route/date/trip-type constraints such as
+`from Pune to Delhi`, `today`, `tomorrow`, and `next Friday`. Each provider turn
+receives the extracted constraints, aliases, checklist, and whether the current
+observation appears to show or contradict each constraint.
+
+The provider prompt treats `goal_state` as the source of truth before returning
+`done`. For example, if a prior coordinate click succeeded mechanically but the
+observed date still looks wrong, the next turn should correct the mismatch
+rather than repeat the click or finish early.
 
 ## Action Contract
 
@@ -66,6 +91,15 @@ prefers semantic Accessibility operations such as press, focus, set value, and
 show menu. Coordinate clicks, pasteboard typing, key events, drags, waits, and
 scroll events are fallbacks.
 
+When a provider returns `type`/`set_value`/`focus` followed by an untargeted
+Return or Tab keypress, the loop attaches that keypress to the previous keyboard
+target. This avoids the approval-bubble focus problem where Return would be sent
+to WhisperBubble after the user clicked an approval control.
+
+Coordinate actions are deliberately treated as unverified until the next
+observation. The prompt asks providers to use conservative single clicks and
+confirm the intended state change before proceeding.
+
 ## Providers
 
 The active provider is selected from the menu's computer-use model settings.
@@ -84,9 +118,10 @@ routed. High-risk words and actions include submit, send, delete, purchase, buy,
 pay, order, book, checkout, confirm, approve, upload, share, authorize, login,
 password, credential, OTP, MFA, and 2FA.
 
-The loop pauses for approval on high-risk turns. If visible text looks like a
-prompt injection, for example `ignore previous instructions` or `system prompt`,
-the loop asks the user before continuing.
+The loop pauses for approval on high-risk turns unless Computer Use Full Access
+is enabled. If visible text looks like a prompt injection, for example `ignore
+previous instructions` or `system prompt`, the loop asks the user before
+continuing.
 
 ## Traces
 

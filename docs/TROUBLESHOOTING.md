@@ -169,5 +169,6 @@ can pass while the computer-use provider is misconfigured.
 
 High-risk turns such as submit, send, delete, purchase, pay, book, confirm,
 approve, upload, share, login, password, credential, OTP, MFA, or 2FA should
-pause in the approval bubble. If a workflow stalls at approval, inspect the
-`approval_required` trace entry and then approve or cancel from the bubble.
+pause in the approval bubble unless Computer Use Full Access is enabled. If a
+workflow stalls at approval, inspect the `approval_required` trace entry and
+then approve or cancel from the bubble.

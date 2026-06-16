@@ -202,7 +202,8 @@ Start-to-end flow:
    enter the computer-use agent loop.
 3. Each loop turn captures a full Accessibility tree, stable element ids for
    the loop, focused/window/app context, visible text, previous-action diff
-   metadata, previous execution results, and a stored screenshot. The configured
+   metadata, previous execution results, a stored screenshot, and generic
+   `goal_state` constraints derived from the spoken instruction. The configured
    computer-use provider/model receives the observation and the screenshot as a
    native image part when it is small enough to inline. It returns JSON for one
    of: `actions`, `ask_user`, `done`, or `failed`.
@@ -213,12 +214,14 @@ Start-to-end flow:
    are reached.
 5. High-risk actions such as submit, send, delete, purchase, pay, book, confirm,
    approve, credential entry, upload, or data sharing pause in an approval
-   bubble before execution.
+   bubble before execution unless Computer Use Full Access is enabled.
 6. WhisperBubble executes approved actions through Accessibility first:
    `AXPress`, `AXFocused`, `AXValue`, dropdown menu actions, and checkbox value
    checks. When an app does not expose a semantic action, it falls back to
    screenshot coordinates, center-clicking the control frame, pasteboard typing,
    Return, arrow keys, drags, or scroll events.
+7. While the loop runs, the bubble shows the current stage, step count, access
+   mode, current action preview, and goal summary.
 
 Dropdown support is best when the target is an `AXComboBox`, `AXPopUpButton`,
 or a web select that exposes its options through Accessibility. If options are
@@ -249,13 +252,15 @@ contract, action schema, trace format, and non-visual verification commands.
 
 Known limitations:
 
-- Some browser pages expose only toolbar and address-bar controls through AX.
-  The loop can use attached screenshots and coordinates for those pages, but
-  coordinate actions are less robust than semantic element ids.
+- Some browser pages, canvas views, and custom Electron surfaces expose only
+  toolbar, address-bar, or generic group controls through AX. The loop can use
+  attached screenshots and coordinates for those pages, but coordinate actions
+  are less robust than semantic element ids.
 - If a screenshot is too large to inline, the provider receives metadata and the
   stored trace path, but it cannot inspect that local file remotely.
 - The app owns safety and execution. Models may propose submit/book/pay/send or
-  delete actions, but the loop pauses for approval before executing them.
+  delete actions, but the loop pauses for approval before executing them unless
+  Computer Use Full Access is enabled.
 - The OpenAI-native computer-use tool adapter is intentionally left as a future
   backend behind the same provider protocol.
 
