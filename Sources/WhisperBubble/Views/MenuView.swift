@@ -396,6 +396,7 @@ struct MenuView: View {
                 )
             )
             computerUseThinkingControl
+            computerUseFullAccessToggle
             HStack(spacing: 8) {
                 healthRow("CU Test", state: model.computerUseLLMHealth)
                 Button("Test CU") {
@@ -405,6 +406,26 @@ struct MenuView: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    private var computerUseFullAccessToggle: some View {
+        Toggle(
+            isOn: Binding(
+                get: { model.llmSettings.computerUseFullAccess },
+                set: { model.setComputerUseFullAccess($0) }
+            )
+        ) {
+            HStack {
+                Text("Full Access")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(model.llmSettings.computerUseFullAccess ? "On" : "Ask")
+                    .foregroundStyle(.primary)
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .help("Skip most computer-use approval prompts; final sends and similar sensitive actions still ask.")
     }
 
     @ViewBuilder

@@ -127,9 +127,55 @@ struct ApprovalRequest: Equatable {
     let cancelTitle: String
 }
 
+struct ComputerUseStatus: Equatable {
+    enum Stage: String, Equatable {
+        case observing
+        case planning
+        case acting
+        case awaitingApproval
+        case resuming
+
+        var title: String {
+            switch self {
+            case .observing:
+                "Reading App"
+            case .planning:
+                "Planning Step"
+            case .acting:
+                "Taking Action"
+            case .awaitingApproval:
+                "Waiting Approval"
+            case .resuming:
+                "Resuming"
+            }
+        }
+    }
+
+    let stage: Stage
+    let turn: Int
+    let maxTurns: Int
+    let detail: String
+    let appName: String
+    let goalSummary: String
+    let isFullAccess: Bool
+
+    var turnText: String {
+        "Step \(min(turn + 1, maxTurns)) of \(maxTurns)"
+    }
+
+    var accessText: String {
+        isFullAccess ? "Full Access" : "Ask"
+    }
+}
+
 private struct PendingComputerUseApproval {
     let loop: ComputerUseAgentLoop
     let approval: PendingComputerUseAgentApproval
+}
+
+private struct PendingBrowserHostApproval {
+    let loop: ComputerUseAgentLoop
+    let approval: PendingComputerUseBrowserHostApproval
 }
 
 @MainActor
@@ -160,8 +206,21 @@ final class WhisperBubbleModel: ObservableObject {
     @Published var tutorialPageIndex: Int = 0
     @Published var approvalRequest: ApprovalRequest?
     @Published var computerUseLLMHealth: HealthState = .warning("Not tested")
+    @Published var computerUseStatus: ComputerUseStatus?
 
     let accessibilityBridge = AccessibilityBridge()
+    private lazy var browserBridge = ComputerUseBrowserBridge(
+        hostPolicyProvider: {
+            ComputerUseBrowserHostPolicyStore.load()
+        },
+        fullAccessProvider: { [weak self] in
+            self?.llmSettings.computerUseFullAccess ?? false
+        }
+    )
+    private lazy var computerUseBackend = ComputerUseBrowserAwareBackend(
+        accessibilityBackend: accessibilityBridge,
+        browserBackend: browserBridge
+    )
     var onShortcutChanged: ((HotKeyShortcut) -> Void)?
     var onShortcutRecordingChanged: ((Bool) -> Void)?
 
@@ -184,9 +243,11 @@ final class WhisperBubbleModel: ObservableObject {
     private var pendingEditableAction: DictationAction = .insert
     private var lastInsertion: LastInsertionRecord?
     private var pendingComputerUseApproval: PendingComputerUseApproval?
+    private var pendingBrowserHostApproval: PendingBrowserHostApproval?
 
     func prepare() {
         isAccessibilityTrusted = accessibilityBridge.isTrusted
+        browserBridge.start()
         refreshLaunchAtLoginStatus()
         refreshHealth()
 
@@ -330,6 +391,11 @@ final class WhisperBubbleModel: ObservableObject {
         llmSettings.geminiComputerUseThinkingLevel = newValue
         LLMSettingsStore.save(llmSettings)
         computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setComputerUseFullAccess(_ newValue: Bool) {
+        llmSettings.computerUseFullAccess = newValue
+        LLMSettingsStore.save(llmSettings)
     }
 
     func setGeminiAPIKey(_ newValue: String) {
@@ -520,6 +586,8 @@ final class WhisperBubbleModel: ObservableObject {
         editableTranscript = ""
         approvalRequest = nil
         pendingComputerUseApproval = nil
+        pendingBrowserHostApproval = nil
+        browserBridge.stop()
     }
 
     private func appendTranscriptDelta(_ delta: String) {
@@ -709,16 +777,31 @@ final class WhisperBubbleModel: ObservableObject {
                 }
 
                 commandLogger.notice("Computer-use agent starting transcriptChars=\(command.text.count, privacy: .public)")
+                let goalState = ComputerUseGoalState(rawTranscript: command.text)
+                let loopConfiguration = ComputerUseLoopConfiguration.agentRun(
+                    fullAccess: llmSettings.computerUseFullAccess
+                )
+                computerUseStatus = ComputerUseStatus(
+                    stage: .observing,
+                    turn: 0,
+                    maxTurns: loopConfiguration.maxTurns,
+                    detail: "Starting with \(pendingAppContext?.name ?? "active app")",
+                    appName: pendingAppContext?.name ?? "Active app",
+                    goalSummary: goalState.summaryLine,
+                    isFullAccess: llmSettings.computerUseFullAccess
+                )
                 let loop = ComputerUseAgentLoop(
                     provider: GenericJSONComputerUseAgentProvider(settings: llmSettings, codexConfig: config),
-                    observer: accessibilityBridge,
-                    executor: accessibilityBridge
+                    observer: computerUseBackend,
+                    executor: computerUseBackend,
+                    configuration: loopConfiguration
                 )
                 let result = await loop.start(
                     input: ComputerUseAgentInput(
                         rawTranscript: command.text,
                         commandWord: commandWord,
-                        appContext: pendingAppContext
+                        appContext: pendingAppContext,
+                        goalState: goalState
                     ),
                     eventHandler: { [weak self] event in
                         self?.applyComputerUseLoopEvent(event)
@@ -899,13 +982,37 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     func approvePendingAction() {
+        if let pendingBrowserHostApproval {
+            let loop = pendingBrowserHostApproval.loop
+            let approval = pendingBrowserHostApproval.approval
+            ComputerUseBrowserHostPolicyStore.allow(approval.host)
+            self.pendingBrowserHostApproval = nil
+            approvalRequest = nil
+            mode = .controllingApp
+            updateComputerUseStatus(stage: .resuming, turn: nil, detail: "Reading \(approval.host)")
+            Task {
+                let result = await loop.resumeAfterBrowserHostApproval(
+                    approval,
+                    eventHandler: { [weak self] event in
+                        self?.applyComputerUseLoopEvent(event)
+                    }
+                )
+                if self.handleComputerUseLoopResult(result, loop: loop) {
+                    self.scheduleClose(after: 1.1)
+                }
+            }
+            return
+        }
+
         guard let pendingComputerUseApproval else { return }
         let loop = pendingComputerUseApproval.loop
         let approval = pendingComputerUseApproval.approval
         self.pendingComputerUseApproval = nil
         approvalRequest = nil
         mode = .controllingApp
+        updateComputerUseStatus(stage: .resuming, turn: nil, detail: "Returning to \(pendingAppContext?.name ?? "the app")")
         Task {
+            await restorePendingTargetForComputerUseApproval(approval)
             let result = await loop.resumeAfterApproval(
                 approval,
                 eventHandler: { [weak self] event in
@@ -920,10 +1027,30 @@ final class WhisperBubbleModel: ObservableObject {
 
     func cancelPendingApproval() {
         pendingComputerUseApproval = nil
+        if let pendingBrowserHostApproval {
+            ComputerUseBrowserHostPolicyStore.block(pendingBrowserHostApproval.approval.host)
+        }
+        pendingBrowserHostApproval = nil
         approvalRequest = nil
+        computerUseStatus = nil
         setTranscript("", animated: false)
         mode = .dismissed
         scheduleClose()
+    }
+
+    private func restorePendingTargetForComputerUseApproval(_ approval: PendingComputerUseAgentApproval) async {
+        if let bundleIdentifier = approval.observation.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleIdentifier.isEmpty,
+           bundleIdentifier != Bundle.main.bundleIdentifier {
+            accessibilityBridge.activateApplication(bundleIdentifier: bundleIdentifier)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            return
+        }
+
+        guard let processIdentifier = pendingAppContext?.processIdentifier else { return }
+        accessibilityBridge.activateApplication(processIdentifier: processIdentifier)
+        try? await Task.sleep(nanoseconds: 180_000_000)
     }
 
     private func shouldEditBeforeInsert(for action: DictationAction) -> Bool {
@@ -1184,19 +1311,43 @@ final class WhisperBubbleModel: ObservableObject {
 
     private func applyComputerUseLoopEvent(_ event: ComputerUseLoopEvent) {
         switch event {
-        case .observing:
+        case .observing(let turn):
             mode = .observingApp
-            setTranscript("Observing \(pendingAppContext?.name ?? "active app")", animated: false)
-        case .planning:
+            let detail = "Reading \(pendingAppContext?.name ?? "active app")"
+            updateComputerUseStatus(stage: .observing, turn: turn, detail: detail)
+            setTranscript(detail, animated: false)
+        case .planning(let turn):
             mode = .planningApp
-            setTranscript("Planning next action", animated: false)
+            let detail = "Choosing the next step"
+            updateComputerUseStatus(stage: .planning, turn: turn, detail: detail)
+            setTranscript(detail, animated: false)
         case .acting(_, let actions):
             mode = .actingApp
-            setTranscript(actions.map(\.previewLine).joined(separator: "\n"), animated: true)
-        case .awaitingApproval(_, let preview):
+            let detail = actions.map(\.previewLine).joined(separator: "\n")
+            updateComputerUseStatus(stage: .acting, turn: nil, detail: detail)
+            setTranscript(detail, animated: true)
+        case .awaitingApproval(let turn, let preview):
+            updateComputerUseStatus(stage: .awaitingApproval, turn: turn, detail: preview)
             setTranscript(preview, animated: true)
             mode = .awaitingApproval
         }
+    }
+
+    private func updateComputerUseStatus(
+        stage: ComputerUseStatus.Stage,
+        turn: Int?,
+        detail: String
+    ) {
+        let current = computerUseStatus
+        computerUseStatus = ComputerUseStatus(
+            stage: stage,
+            turn: turn ?? current?.turn ?? 0,
+            maxTurns: current?.maxTurns ?? ComputerUseLoopConfiguration.default.maxTurns,
+            detail: detail,
+            appName: pendingAppContext?.name ?? current?.appName ?? "Active app",
+            goalSummary: current?.goalSummary ?? "",
+            isFullAccess: llmSettings.computerUseFullAccess
+        )
     }
 
     @discardableResult
@@ -1208,6 +1359,7 @@ final class WhisperBubbleModel: ObservableObject {
         case .done:
             setTranscript(result.summary, animated: true)
             mode = .controlledApp
+            computerUseStatus = nil
             return true
         case .approvalRequired:
             guard let approval = result.approval else {
@@ -1231,16 +1383,42 @@ final class WhisperBubbleModel: ObservableObject {
             realtimeClient?.disconnect()
             realtimeClient = nil
             return false
+        case .browserHostApprovalRequired:
+            guard let approval = result.browserHostApproval else {
+                fail("Website approval was required, but no host was available.")
+                return false
+            }
+
+            pendingBrowserHostApproval = PendingBrowserHostApproval(
+                loop: loop,
+                approval: approval
+            )
+            approvalRequest = ApprovalRequest(
+                title: "Approve Website Access",
+                message: "WhisperBubble wants to read and control page elements in Chrome for \(approval.host).",
+                preview: approval.preview,
+                risk: .medium,
+                confirmTitle: "Allow",
+                cancelTitle: "Block"
+            )
+            mode = .awaitingApproval
+            realtimeClient?.disconnect()
+            realtimeClient = nil
+            return false
         case .askUser:
+            computerUseStatus = nil
             blockComputerUse(result.question ?? result.summary)
             return false
         case .failed:
+            computerUseStatus = nil
             fail(result.failureReason ?? result.summary)
             return false
         case .blocked, .maxTurnsReached:
+            computerUseStatus = nil
             blockComputerUse(result.failureReason ?? result.summary)
             return false
         case .cancelled:
+            computerUseStatus = nil
             mode = .cancelled
             scheduleClose()
             return false
@@ -1253,7 +1431,9 @@ final class WhisperBubbleModel: ObservableObject {
         realtimeClient = nil
         isPushActive = false
         pendingComputerUseApproval = nil
+        pendingBrowserHostApproval = nil
         approvalRequest = nil
+        computerUseStatus = nil
         setTranscript(message, animated: true)
         mode = .blocked(message)
         scheduleClose(after: 3.2)

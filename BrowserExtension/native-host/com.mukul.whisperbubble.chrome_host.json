@@ -1,0 +1,9 @@
+{
+  "name": "com.mukul.whisperbubble.chrome_host",
+  "description": "WhisperBubble Chrome DOM adapter native messaging host",
+  "path": "/Applications/WhisperBubble.app/Contents/MacOS/WhisperBubbleChromeHost",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+  ]
+}

@@ -207,7 +207,7 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
-    ) -> ComputerUseObservation {
+    ) async -> ComputerUseObservation {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             computerUseTargetsByID = [:]
             return ComputerUseObservation(
@@ -650,6 +650,10 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             guard let target else { return false }
             return await select(action.primaryText, in: target)
         case "press_key":
+            if let target,
+               focus(target) || clickCenter(of: target) {
+                try? await Task.sleep(nanoseconds: 90_000_000)
+            }
             return postNamedKey(action.key)
         case "scroll":
             if action.dx != 0 || action.dy != 0 {
@@ -875,8 +879,25 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     func activateApplication(processIdentifier: pid_t) {
-        NSRunningApplication(processIdentifier: processIdentifier)?
-            .activate(options: [.activateIgnoringOtherApps])
+        activate(NSRunningApplication(processIdentifier: processIdentifier))
+    }
+
+    func activateApplication(bundleIdentifier: String) {
+        let cleaned = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+
+        activate(NSRunningApplication.runningApplications(withBundleIdentifier: cleaned).first)
+    }
+
+    private func activate(_ application: NSRunningApplication?) {
+        guard let application else { return }
+
+        application.unhide()
+        if #available(macOS 14.0, *) {
+            application.activate(options: [])
+        } else {
+            application.activate(options: [.activateIgnoringOtherApps])
+        }
     }
 
     func copyToClipboard(_ text: String) {

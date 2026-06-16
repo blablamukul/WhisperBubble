@@ -13,6 +13,9 @@ struct BubbleView: View {
                 editorContent(metrics: metrics)
             } else if model.mode == .awaitingApproval {
                 approvalContent(metrics: metrics)
+            } else if let computerUseStatus = model.computerUseStatus,
+                      model.mode.isComputerUseStatusMode {
+                computerUseContent(status: computerUseStatus, metrics: metrics)
             } else {
                 statusContent(previewText: previewText, metrics: metrics)
             }
@@ -45,6 +48,56 @@ struct BubbleView: View {
             }
 
             Spacer(minLength: 0)
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+    }
+
+    private func computerUseContent(status: ComputerUseStatus, metrics: BubbleMetrics) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            SignalGlyph(level: model.level, mode: model.mode)
+                .frame(width: 28, height: 28)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(status.stage.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(status.turnText)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.primary.opacity(0.08), in: Capsule(style: .continuous))
+
+                    Spacer(minLength: 0)
+
+                    Text(status.accessText)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text(status.detail)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !status.goalSummary.isEmpty {
+                    Text(status.goalSummary)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                }
+            }
         }
         .padding(.horizontal, metrics.horizontalPadding)
         .padding(.vertical, metrics.verticalPadding)
@@ -302,6 +355,18 @@ enum BubbleLayout {
             )
         }
 
+        if mode.isComputerUseStatusMode {
+            let horizontalPadding: CGFloat = 16
+            return BubbleMetrics(
+                size: CGSize(width: 390, height: 112),
+                previewLineLimit: 3,
+                subtitleMaxWidth: 390 - horizontalPadding * 2 - 28 - 12,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: 13,
+                cornerRadius: 26
+            )
+        }
+
         let preview = previewSizingText(transcript: transcript, mode: mode)
         let lineLimit = lineLimit(for: preview)
         let size = size(for: lineLimit)
@@ -362,6 +427,17 @@ enum BubbleLayout {
             CGSize(width: 252, height: 102)
         default:
             CGSize(width: 252, height: 124)
+        }
+    }
+}
+
+private extension BubbleMode {
+    var isComputerUseStatusMode: Bool {
+        switch self {
+        case .observingApp, .planningApp, .actingApp, .controllingApp:
+            return true
+        default:
+            return false
         }
     }
 }

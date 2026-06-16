@@ -11,6 +11,7 @@ final class LLMSettingsTests: XCTestCase {
     func testComputerUseThinkingDefaultsAreProviderSpecific() {
         XCTAssertEqual(LLMSettings.defaultAzureComputerUseReasoningEffort, .medium)
         XCTAssertEqual(LLMSettings.defaultGeminiComputerUseThinkingLevel, .medium)
+        XCTAssertFalse(LLMSettings.defaultComputerUseFullAccess)
         XCTAssertTrue(OpenAIReasoningEffort.allCases.contains(.xhigh))
         XCTAssertFalse(GeminiThinkingLevel.allCases.contains { $0.rawValue == "xhigh" })
     }

@@ -15,16 +15,23 @@ Computer-use commands are routed by `IntentRouter` and then handled by
 Each loop turn:
 
 1. Captures an observation from `AccessibilityBridge`.
-2. Sends the goal, app context, observation, and previous action result to the
-   configured computer-use provider.
+2. Extracts a lightweight `goal_state` from the spoken goal and sends it with
+   the app context, observation, and previous action result to the configured
+   computer-use provider.
 3. Receives one provider-neutral decision: `actions`, `ask_user`, `done`, or
    `failed`.
 4. Checks risk before execution.
 5. Executes local actions through Accessibility first, with event fallbacks.
 6. Captures the next observation and repeats.
 
-The default loop guardrails are eight turns, thirty actions, and ninety seconds.
-High-risk action turns pause in the native approval bubble before execution.
+The base loop guardrails are eight turns, thirty actions, and ninety seconds.
+Agent voice runs use a larger budget: ten turns, forty actions, and 120 seconds;
+Computer Use Full Access increases that to fourteen turns, sixty actions, and
+180 seconds. High-risk action turns pause in the native approval bubble before
+execution unless Computer Use Full Access is enabled in the app menu.
+
+The floating bubble shows the current stage, step count, access mode, current
+action preview, and goal summary while the loop is running.
 
 ## Observation Contract
 
@@ -34,6 +41,8 @@ An observation includes:
 - focused element id;
 - compact legacy control descriptors for compatibility;
 - a richer Accessibility tree with stable ids for the current loop;
+- optional Chrome DOM semantics when the browser adapter is connected for the
+  current host;
 - visible text;
 - screenshot metadata and path;
 - a diff from the previous turn, including focus/title/app changes, changed
@@ -42,6 +51,24 @@ An observation includes:
 Screenshots are runtime context and trace artifacts. They are not a visual QA
 requirement; normal verification should stay non-visual unless the user
 explicitly asks otherwise.
+
+Only one screenshot is captured per observation turn. The provider can request
+`observe` or `screenshot`, but those actions intentionally hand control back to
+the loop so the next turn sees a fresh observation instead of repeatedly acting
+from stale pixels.
+
+## Goal State
+
+`ComputerUseGoalState` extracts generic, site-agnostic constraints from the
+spoken goal. Today it recognizes simple route/date/trip-type constraints such as
+`from Pune to Delhi`, `today`, `tomorrow`, and `next Friday`. Each provider turn
+receives the extracted constraints, aliases, checklist, and whether the current
+observation appears to show or contradict each constraint.
+
+The provider prompt treats `goal_state` as the source of truth before returning
+`done`. For example, if a prior coordinate click succeeded mechanically but the
+observed date still looks wrong, the next turn should correct the mismatch
+rather than repeat the click or finish early.
 
 ## Action Contract
 
@@ -66,6 +93,44 @@ prefers semantic Accessibility operations such as press, focus, set value, and
 show menu. Coordinate clicks, pasteboard typing, key events, drags, waits, and
 scroll events are fallbacks.
 
+When a provider returns `type`/`set_value`/`focus` followed by an untargeted
+Return or Tab keypress, the loop attaches that keypress to the previous keyboard
+target. This avoids the approval-bubble focus problem where Return would be sent
+to WhisperBubble after the user clicked an approval control.
+
+Coordinate actions are deliberately treated as unverified until the next
+observation. The prompt asks providers to use conservative single clicks and
+confirm the intended state change before proceeding.
+
+## Chrome DOM Adapter
+
+Browser apps may expose only Chrome toolbar controls through Accessibility. The
+Chrome DOM adapter seam adds optional `web_semantics` to each observation so a
+future extension bridge can provide page URL/title, viewport metadata, visible
+DOM controls, accessible names, form context, focus/value state, and DOM action
+affordances.
+
+`ComputerUseBackendSelector` prefers `chrome_dom` when the adapter is connected
+and the current host has actionable DOM nodes. Otherwise the loop keeps using
+Accessibility first and screenshot coordinates as fallback. Page text from DOM
+observations is still treated as untrusted input and participates in the same
+prompt-injection guard as Accessibility visible text.
+
+Browser host access is ask-per-host by default. Computer Use Full Access bypasses
+the host prompt for unblocked hosts, but explicit host blocks still win and
+high-risk send/submit/delete/payment-style actions stay under the normal
+computer-use risk policy.
+
+At runtime the computer-use backend is composite: `AccessibilityBridge` always
+captures the native app context and screenshot, and the browser bridge adds
+`web_semantics` only when Chrome is frontmost and the native host/extension can
+observe the active tab. DOM-targeted actions are routed through the browser
+bridge; AX ids and coordinate fallbacks continue through the Accessibility/CG
+executor.
+
+See [Chrome DOM Adapter](CHROME_DOM_ADAPTER.md) for the extension/native bridge
+architecture, safety model, and implementation phases.
+
 ## Providers
 
 The active provider is selected from the menu's computer-use model settings.
@@ -84,9 +149,10 @@ routed. High-risk words and actions include submit, send, delete, purchase, buy,
 pay, order, book, checkout, confirm, approve, upload, share, authorize, login,
 password, credential, OTP, MFA, and 2FA.
 
-The loop pauses for approval on high-risk turns. If visible text looks like a
-prompt injection, for example `ignore previous instructions` or `system prompt`,
-the loop asks the user before continuing.
+The loop pauses for approval on high-risk turns unless Computer Use Full Access
+is enabled. If visible text looks like a prompt injection, for example `ignore
+previous instructions` or `system prompt`, the loop asks the user before
+continuing.
 
 ## Traces
 

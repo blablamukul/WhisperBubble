@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const contentScriptURL = pathToFileURL(new URL("../contentScript.js", import.meta.url).pathname).href;
+
+class FakeEvent {
+  constructor(type, options = {}) {
+    this.type = type;
+    this.bubbles = Boolean(options.bubbles);
+    this.cancelable = Boolean(options.cancelable);
+  }
+}
+
+class FakeInputEvent extends FakeEvent {
+  constructor(type, options = {}) {
+    super(type, options);
+    this.inputType = options.inputType || "";
+    this.data = options.data || "";
+  }
+}
+
+class FakeKeyboardEvent extends FakeEvent {
+  constructor(type, options = {}) {
+    super(type, options);
+    this.key = options.key || "";
+    this.code = options.code || "";
+  }
+}
+
+class FakeElement {
+  constructor(tagName, attributes = {}, options = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.attributes = { ...attributes };
+    this.children = [];
+    this.parentElement = null;
+    this.nodeType = 1;
+    this.ownerDocument = null;
+    this.innerText = options.innerText || "";
+    this.textContent = options.textContent ?? this.innerText;
+    this.value = options.value || "";
+    this.checked = Boolean(options.checked);
+    this.selected = Boolean(options.selected);
+    this.disabled = Boolean(options.disabled);
+    this.readOnly = Boolean(options.readOnly);
+    this.required = Boolean(options.required);
+    this.clicked = false;
+    this.events = [];
+    this.rect = options.rect || { x: 10, y: 20, width: 120, height: 32 };
+    this.style = {
+      visibility: options.visibility || "visible",
+      display: options.display || "block",
+      pointerEvents: options.pointerEvents || "auto"
+    };
+    this.options = options.options || [];
+  }
+
+  get id() {
+    return this.attributes.id || "";
+  }
+
+  get name() {
+    return this.attributes.name || "";
+  }
+
+  append(...children) {
+    for (const child of children) {
+      child.parentElement = this;
+      child.ownerDocument = this.ownerDocument;
+      this.children.push(child);
+      if (this.ownerDocument) {
+        this.ownerDocument.attach(child);
+      }
+    }
+  }
+
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  getBoundingClientRect() {
+    return this.rect;
+  }
+
+  focus() {
+    if (this.ownerDocument) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+
+  click() {
+    this.clicked = true;
+    if ("checked" in this && this.tagName === "INPUT") {
+      const type = String(this.getAttribute("type") || "").toLowerCase();
+      if (type === "checkbox") {
+        this.checked = !this.checked;
+      }
+    }
+  }
+
+  dispatchEvent(event) {
+    this.events.push(event);
+    return true;
+  }
+
+  closest(selectorList) {
+    let current = this;
+    const selectors = selectorList.split(",").map((selector) => selector.trim().toLowerCase());
+    while (current) {
+      const tag = current.tagName.toLowerCase();
+      if (selectors.includes(tag)) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selectorList) {
+    return this.ownerDocument.querySelectorAll(selectorList, this);
+  }
+}
+
+class FakeDocument {
+  constructor() {
+    this.elements = [];
+    this.activeElement = null;
+    this.readyState = "complete";
+    this.title = "Fixture Form";
+    this.body = new FakeElement("body");
+    this.body.ownerDocument = this;
+    this.attach(this.body);
+  }
+
+  attach(element) {
+    element.ownerDocument = this;
+    if (!this.elements.includes(element)) {
+      this.elements.push(element);
+    }
+    for (const child of element.children) {
+      this.attach(child);
+    }
+  }
+
+  getElementById(id) {
+    return this.elements.find((element) => element.id === id) || null;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  querySelectorAll(selectorList, root = null) {
+    const candidates = root ? descendantsOf(root) : this.elements;
+    const selectors = selectorList.split(",").map((selector) => selector.trim());
+    return candidates.filter((element) => selectors.some((selector) => matchesSelector(element, selector)));
+  }
+
+  execCommand(command, _showUI, value) {
+    if (command === "insertText" && this.activeElement) {
+      this.activeElement.textContent += value;
+      this.activeElement.innerText += value;
+      return true;
+    }
+    return false;
+  }
+}
+
+function descendantsOf(root) {
+  const result = [];
+  const visit = (node) => {
+    for (const child of node.children) {
+      result.push(child);
+      visit(child);
+    }
+  };
+  visit(root);
+  return result;
+}
+
+function matchesSelector(element, selector) {
+  if (selector === "[role]") return Boolean(element.getAttribute("role"));
+  if (selector === "[contenteditable='true']") return element.getAttribute("contenteditable") === "true";
+  if (selector === "[tabindex]:not([tabindex='-1'])") {
+    const value = element.getAttribute("tabindex");
+    return value !== null && value !== "-1";
+  }
+  if (selector === "a[href]") return element.tagName === "A" && Boolean(element.getAttribute("href"));
+  if (selector.startsWith("label[for=\"")) {
+    const id = selector.slice("label[for=\"".length, -2);
+    return element.tagName === "LABEL" && element.getAttribute("for") === id;
+  }
+  return element.tagName.toLowerCase() === selector.toLowerCase();
+}
+
+async function loadAdapter(document) {
+  globalThis.__whisperBubbleBrowserAdapterLoaded = false;
+  globalThis.__WHISPERBUBBLE_ADAPTER_TEST__ = true;
+  globalThis.Node = { ELEMENT_NODE: 1 };
+  globalThis.Event = FakeEvent;
+  globalThis.InputEvent = FakeInputEvent;
+  globalThis.KeyboardEvent = FakeKeyboardEvent;
+  globalThis.location = { href: "https://example.test/form" };
+  globalThis.window = {
+    CSS: { escape: (value) => String(value).replace(/"/g, "\\\"") },
+    innerWidth: 1280,
+    innerHeight: 720,
+    scrollX: 5,
+    scrollY: 7,
+    devicePixelRatio: 2,
+    top: null,
+    scrollBy(dx, dy) {
+      this.scrollX += dx;
+      this.scrollY += dy;
+    }
+  };
+  globalThis.window.top = globalThis.window;
+  globalThis.CSS = globalThis.window.CSS;
+  globalThis.document = document;
+  globalThis.getComputedStyle = (element) => element.style;
+  globalThis.chrome = {
+    runtime: {
+      onMessage: {
+        addListener(listener) {
+          globalThis.__whisperBubbleMessageListener = listener;
+        }
+      }
+    }
+  };
+
+  await import(`${contentScriptURL}?cacheBust=${Date.now()}-${Math.random()}`);
+  return globalThis.__whisperBubbleDOMAdapterTestAPI;
+}
+
+function fixtureDocument() {
+  const document = new FakeDocument();
+  const form = new FakeElement("form");
+  const title = new FakeElement("h2", {}, { innerText: "Checkout" });
+  const nameLabel = new FakeElement("label", { for: "fullName" }, { innerText: "Full name" });
+  const nameInput = new FakeElement("input", { id: "fullName", name: "customer_name", placeholder: "Name" });
+  const hiddenButton = new FakeElement("button", {}, {
+    innerText: "Hidden",
+    display: "none"
+  });
+  const newsletter = new FakeElement("input", { id: "newsletter", type: "checkbox", "aria-label": "Newsletter" });
+  const country = new FakeElement("select", { id: "country" }, {
+    options: [
+      { value: "us", text: "United States" },
+      { value: "in", text: "India" }
+    ]
+  });
+  form.ownerDocument = document;
+  form.append(title, nameLabel, nameInput, hiddenButton, newsletter, country);
+  document.body.append(form);
+  document.attach(document.body);
+  return { document, nameInput, hiddenButton, newsletter, country };
+}
+
+test("collectDOMSnapshot extracts labels, form context, stable keys, and filters hidden controls", async () => {
+  const { document, nameInput, hiddenButton } = fixtureDocument();
+  const adapter = await loadAdapter(document);
+
+  const snapshot = adapter.collectDOMSnapshot();
+  const nameNode = snapshot.nodes.find((node) => node.stable_key === "input:fullName");
+
+  assert.ok(nameNode);
+  assert.equal(nameNode.label_text, "Full name");
+  assert.equal(nameNode.placeholder, "Name");
+  assert.equal(nameNode.role, "textbox");
+  assert.deepEqual(nameNode.form_context, ["Checkout", "Full name"]);
+  assert.equal(snapshot.page.url, "https://example.test/form");
+  assert.equal(snapshot.page.viewport.device_scale_factor, 2);
+  assert.equal(snapshot.nodes.some((node) => node.text === hiddenButton.innerText), false);
+  assert.equal(adapter.findTarget({ stable_key: "input:fullName" }), nameInput);
+});
+
+test("executeDOMActions updates values, select fields, and checkbox state with DOM events", async () => {
+  const { document, nameInput, newsletter, country } = fixtureDocument();
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "set_value", stable_key: "input:fullName", text: "Ada Lovelace" },
+    { action: "select", stable_key: "select:country", value: "India" },
+    { action: "check", stable_key: "input:newsletter" }
+  ]);
+
+  assert.deepEqual(results.map((result) => result.succeeded), [true, true, true]);
+  assert.equal(nameInput.value, "Ada Lovelace");
+  assert.equal(country.value, "in");
+  assert.equal(newsletter.checked, true);
+  assert.equal(document.activeElement, newsletter);
+  assert.ok(nameInput.events.some((event) => event.type === "input"));
+  assert.ok(country.events.some((event) => event.type === "change"));
+});
+
+test("executeDOMActions stops after first failed target lookup", async () => {
+  const { document, nameInput } = fixtureDocument();
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "set_value", stable_key: "missing", text: "Nope" },
+    { action: "set_value", stable_key: "input:fullName", text: "Ada" }
+  ]);
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0].succeeded, false);
+  assert.equal(results[0].message, "DOM target not found");
+  assert.equal(nameInput.value, "");
+});

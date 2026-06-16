@@ -7,7 +7,8 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "WhisperBubble", targets: ["WhisperBubble"])
+        .executable(name: "WhisperBubble", targets: ["WhisperBubble"]),
+        .executable(name: "WhisperBubbleChromeHost", targets: ["WhisperBubbleChromeHost"])
     ],
     targets: [
         .executableTarget(
@@ -22,6 +23,10 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("ServiceManagement")
             ]
+        ),
+        .executableTarget(
+            name: "WhisperBubbleChromeHost",
+            path: "Sources/WhisperBubbleChromeHost"
         ),
         .testTarget(
             name: "WhisperBubbleTests",

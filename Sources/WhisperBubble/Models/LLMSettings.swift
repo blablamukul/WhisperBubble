@@ -75,6 +75,7 @@ struct LLMSettings: Equatable {
     var geminiComputerUseModelName: String
     var azureComputerUseReasoningEffort: OpenAIReasoningEffort
     var geminiComputerUseThinkingLevel: GeminiThinkingLevel
+    var computerUseFullAccess: Bool
     var geminiAPIKey: String
 
     static let defaultAzureModelName = "gpt-5.4-nano"
@@ -83,6 +84,7 @@ struct LLMSettings: Equatable {
     static let defaultGeminiComputerUseModelName = "gemini-3.5-flash"
     static let defaultAzureComputerUseReasoningEffort: OpenAIReasoningEffort = .medium
     static let defaultGeminiComputerUseThinkingLevel: GeminiThinkingLevel = .medium
+    static let defaultComputerUseFullAccess = false
 }
 
 enum LLMSettingsStore {
@@ -94,6 +96,7 @@ enum LLMSettingsStore {
     private static let geminiComputerUseModelKey = "WhisperBubble.llm.computerUse.geminiModel"
     private static let azureComputerUseReasoningEffortKey = "WhisperBubble.llm.computerUse.azureReasoningEffort"
     private static let geminiComputerUseThinkingLevelKey = "WhisperBubble.llm.computerUse.geminiThinkingLevel"
+    private static let computerUseFullAccessKey = "WhisperBubble.llm.computerUse.fullAccess"
     private static let geminiAPIKeyAccount = "gemini-api-key"
 
     static func load() -> LLMSettings {
@@ -121,6 +124,9 @@ enum LLMSettingsStore {
         let geminiThinkingLevel = defaults.string(forKey: geminiComputerUseThinkingLevelKey)
             .flatMap(GeminiThinkingLevel.init(rawValue:))
             ?? LLMSettings.defaultGeminiComputerUseThinkingLevel
+        let computerUseFullAccess = defaults.object(forKey: computerUseFullAccessKey) == nil
+            ? LLMSettings.defaultComputerUseFullAccess
+            : defaults.bool(forKey: computerUseFullAccessKey)
 
         return LLMSettings(
             provider: provider,
@@ -131,6 +137,7 @@ enum LLMSettingsStore {
             geminiComputerUseModelName: geminiComputerUseModel,
             azureComputerUseReasoningEffort: azureReasoningEffort,
             geminiComputerUseThinkingLevel: geminiThinkingLevel,
+            computerUseFullAccess: computerUseFullAccess,
             geminiAPIKey: KeychainSecretStore.string(for: geminiAPIKeyAccount)
         )
     }
@@ -153,6 +160,7 @@ enum LLMSettingsStore {
         )
         defaults.set(settings.azureComputerUseReasoningEffort.rawValue, forKey: azureComputerUseReasoningEffortKey)
         defaults.set(settings.geminiComputerUseThinkingLevel.rawValue, forKey: geminiComputerUseThinkingLevelKey)
+        defaults.set(settings.computerUseFullAccess, forKey: computerUseFullAccessKey)
         KeychainSecretStore.setString(settings.geminiAPIKey, for: geminiAPIKeyAccount)
     }
 

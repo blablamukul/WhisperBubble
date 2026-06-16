@@ -12,7 +12,7 @@ protocol ComputerUseObserving: AnyObject {
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
-    ) -> ComputerUseObservation
+    ) async -> ComputerUseObservation
 }
 
 @MainActor
@@ -42,14 +42,37 @@ struct ComputerUseAgentInput: Equatable {
     let rawTranscript: String
     let commandWord: String
     let appContext: AppContext?
+    let goalState: ComputerUseGoalState
+
+    init(
+        rawTranscript: String,
+        commandWord: String,
+        appContext: AppContext?,
+        goalState: ComputerUseGoalState? = nil
+    ) {
+        self.rawTranscript = rawTranscript
+        self.commandWord = commandWord
+        self.appContext = appContext
+        self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: rawTranscript)
+    }
 }
 
 struct ComputerUseLoopConfiguration: Equatable {
     var maxTurns: Int = 8
     var maxActionCount: Int = 30
     var timeoutSeconds: TimeInterval = 90
+    var allowsHighRiskActionsWithoutApproval = false
 
     static let `default` = ComputerUseLoopConfiguration()
+
+    static func agentRun(fullAccess: Bool) -> ComputerUseLoopConfiguration {
+        ComputerUseLoopConfiguration(
+            maxTurns: fullAccess ? 14 : 10,
+            maxActionCount: fullAccess ? 60 : 40,
+            timeoutSeconds: fullAccess ? 180 : 120,
+            allowsHighRiskActionsWithoutApproval: fullAccess
+        )
+    }
 }
 
 enum ComputerUseLoopEvent: Equatable {
@@ -62,6 +85,7 @@ enum ComputerUseLoopEvent: Equatable {
 enum ComputerUseLoopOutcome: Equatable {
     case done
     case approvalRequired
+    case browserHostApprovalRequired
     case askUser
     case failed
     case blocked
@@ -75,6 +99,7 @@ struct ComputerUseLoopResult {
     let question: String?
     let failureReason: String?
     let approval: PendingComputerUseAgentApproval?
+    let browserHostApproval: PendingComputerUseBrowserHostApproval?
 
     static func done(_ summary: String) -> ComputerUseLoopResult {
         ComputerUseLoopResult(
@@ -82,7 +107,8 @@ struct ComputerUseLoopResult {
             summary: summary.nilIfBlank ?? "Action complete",
             question: nil,
             failureReason: nil,
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -92,7 +118,19 @@ struct ComputerUseLoopResult {
             summary: approval.preview,
             question: nil,
             failureReason: nil,
-            approval: approval
+            approval: approval,
+            browserHostApproval: nil
+        )
+    }
+
+    static func browserHostApprovalRequired(_ approval: PendingComputerUseBrowserHostApproval) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .browserHostApprovalRequired,
+            summary: approval.preview,
+            question: nil,
+            failureReason: nil,
+            approval: nil,
+            browserHostApproval: approval
         )
     }
 
@@ -102,7 +140,8 @@ struct ComputerUseLoopResult {
             summary: question.nilIfBlank ?? "More information is needed.",
             question: question.nilIfBlank ?? "More information is needed.",
             failureReason: nil,
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -112,7 +151,8 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Could not complete app action.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Could not complete app action.",
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -122,7 +162,8 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Computer use was blocked.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Computer use was blocked.",
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 }
@@ -661,8 +702,37 @@ struct ComputerUseObservation: Equatable {
     let controls: [ComputerUseControlDescriptor]
     let nodes: [ComputerUseAccessibilityNode]
     let visibleText: [String]
+    let webSemantics: ComputerUseWebSemanticObservation?
     let screenshot: ComputerUseScreenshot?
     let diff: ComputerUseObservationDiff
+
+    init(
+        turnIndex: Int,
+        capturedAt: Date,
+        appName: String?,
+        bundleIdentifier: String?,
+        windowTitle: String?,
+        focusedElementID: Int?,
+        controls: [ComputerUseControlDescriptor],
+        nodes: [ComputerUseAccessibilityNode],
+        visibleText: [String],
+        webSemantics: ComputerUseWebSemanticObservation? = nil,
+        screenshot: ComputerUseScreenshot?,
+        diff: ComputerUseObservationDiff
+    ) {
+        self.turnIndex = turnIndex
+        self.capturedAt = capturedAt
+        self.appName = appName
+        self.bundleIdentifier = bundleIdentifier
+        self.windowTitle = windowTitle
+        self.focusedElementID = focusedElementID
+        self.controls = controls
+        self.nodes = nodes
+        self.visibleText = visibleText
+        self.webSemantics = webSemantics
+        self.screenshot = screenshot
+        self.diff = diff
+    }
 
     func with(turnIndex: Int, diff: ComputerUseObservationDiff) -> ComputerUseObservation {
         ComputerUseObservation(
@@ -675,6 +745,24 @@ struct ComputerUseObservation: Equatable {
             controls: controls,
             nodes: nodes,
             visibleText: visibleText,
+            webSemantics: webSemantics,
+            screenshot: screenshot,
+            diff: diff
+        )
+    }
+
+    func with(webSemantics: ComputerUseWebSemanticObservation?) -> ComputerUseObservation {
+        ComputerUseObservation(
+            turnIndex: turnIndex,
+            capturedAt: capturedAt,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            focusedElementID: focusedElementID,
+            controls: controls,
+            nodes: nodes,
+            visibleText: visibleText,
+            webSemantics: webSemantics,
             screenshot: screenshot,
             diff: diff
         )
@@ -690,6 +778,7 @@ struct ComputerUseObservation: Equatable {
                 "window_title": windowTitle ?? ""
             ],
             "focused_element_id": focusedElementID ?? 0,
+            "preferred_backend": ComputerUseBackendSelector.preferredBackend(for: self).rawValue,
             "controls": controls.map { control in
                 [
                     "id": control.id,
@@ -704,6 +793,7 @@ struct ComputerUseObservation: Equatable {
             },
             "accessibility_tree": nodes.map { $0.dictionaryValue() },
             "visible_text": visibleText,
+            "web_semantics": webSemantics?.dictionaryValue() ?? [:],
             "screenshot": screenshot?.dictionaryValue(includeData: includeScreenshotData) ?? [:],
             "diff": diff.dictionaryValue()
         ]
@@ -712,6 +802,7 @@ struct ComputerUseObservation: Equatable {
 
 struct ComputerUseAgentProviderRequest: Equatable {
     let goal: String
+    let goalState: ComputerUseGoalState
     let commandWord: String
     let turnIndex: Int
     let maxTurns: Int
@@ -719,9 +810,30 @@ struct ComputerUseAgentProviderRequest: Equatable {
     let observation: ComputerUseObservation
     let previousActionResult: ComputerUseActionExecutionBatch?
 
+    init(
+        goal: String,
+        goalState: ComputerUseGoalState? = nil,
+        commandWord: String,
+        turnIndex: Int,
+        maxTurns: Int,
+        appContext: AppContext?,
+        observation: ComputerUseObservation,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) {
+        self.goal = goal
+        self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: goal)
+        self.commandWord = commandWord
+        self.turnIndex = turnIndex
+        self.maxTurns = maxTurns
+        self.appContext = appContext
+        self.observation = observation
+        self.previousActionResult = previousActionResult
+    }
+
     func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
         [
             "goal": goal,
+            "goal_state": goalState.dictionaryValue(observation: observation),
             "command_word": commandWord,
             "turn_index": turnIndex,
             "max_turns": maxTurns,
@@ -806,6 +918,26 @@ final class PendingComputerUseAgentApproval {
     }
 }
 
+final class PendingComputerUseBrowserHostApproval {
+    fileprivate let state: ComputerUseLoopState
+    let host: String
+    let observation: ComputerUseObservation
+
+    var preview: String {
+        "Allow Chrome DOM access for \(host)?"
+    }
+
+    fileprivate init(
+        state: ComputerUseLoopState,
+        host: String,
+        observation: ComputerUseObservation
+    ) {
+        self.state = state
+        self.host = host
+        self.observation = observation
+    }
+}
+
 fileprivate final class ComputerUseLoopState {
     let traceID = UUID().uuidString
     let input: ComputerUseAgentInput
@@ -868,6 +1000,13 @@ final class ComputerUseAgentLoop {
         return await continueLoop(state: state, eventHandler: eventHandler)
     }
 
+    func resumeAfterBrowserHostApproval(
+        _ approval: PendingComputerUseBrowserHostApproval,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult {
+        await continueLoop(state: approval.state, eventHandler: eventHandler)
+    }
+
     private func continueLoop(
         state: ComputerUseLoopState,
         eventHandler: (ComputerUseLoopEvent) -> Void
@@ -893,7 +1032,7 @@ final class ComputerUseAgentLoop {
             }
 
             eventHandler(.observing(turn: state.turnIndex))
-            var observation = observer.captureComputerUseObservation(
+            var observation = await observer.captureComputerUseObservation(
                 idRegistry: state.idRegistry,
                 previousActionResult: state.previousActionResult
             )
@@ -917,9 +1056,20 @@ final class ComputerUseAgentLoop {
                     "The active app is showing suspicious instructions: \(suspiciousText). Please confirm what to do next."
                 )
             }
+            if observation.webSemantics?.status == .hostApprovalRequired {
+                let host = observation.webSemantics?.page.parsedURL?.host(percentEncoded: false) ?? "this website"
+                let approval = PendingComputerUseBrowserHostApproval(
+                    state: state,
+                    host: host,
+                    observation: observation
+                )
+                eventHandler(.awaitingApproval(turn: state.turnIndex, preview: approval.preview))
+                return .browserHostApprovalRequired(approval)
+            }
 
             let request = ComputerUseAgentProviderRequest(
                 goal: state.input.rawTranscript,
+                goalState: state.input.goalState,
                 commandWord: state.input.commandWord,
                 turnIndex: state.turnIndex,
                 maxTurns: state.configuration.maxTurns,
@@ -963,7 +1113,9 @@ final class ComputerUseAgentLoop {
             case .askUser:
                 return .askUser(decision.question.nilIfBlank ?? decision.reason.nilIfBlank ?? "More information is needed.")
             case .actions:
-                let actions = decision.actions.compactMap { $0.normalized() }
+                let actions = ComputerUseActionSequencer.targetedKeyPresses(
+                    in: decision.actions.compactMap { $0.normalized() }
+                )
                 guard !actions.isEmpty else {
                     return .failed("The provider returned no executable actions.")
                 }
@@ -973,7 +1125,13 @@ final class ComputerUseAgentLoop {
                 }
 
                 let risk = ComputerUseRiskPolicy.risk(for: actions, decisionText: decision.reason)
-                if risk == .high {
+                let requiresApprovalWithFullAccess = risk == .high
+                    && ComputerUseRiskPolicy.requiresApprovalEvenWithFullAccess(
+                        for: actions,
+                        decisionText: decision.reason,
+                        observation: observation
+                    )
+                if risk == .high && (!state.configuration.allowsHighRiskActionsWithoutApproval || requiresApprovalWithFullAccess) {
                     let approval = PendingComputerUseAgentApproval(
                         state: state,
                         actions: actions,
@@ -991,6 +1149,18 @@ final class ComputerUseAgentLoop {
                         ]
                     )
                     return .approvalRequired(approval)
+                }
+                if risk == .high {
+                    ComputerUseTraceStore.writeTurn(
+                        traceID: state.traceID,
+                        turn: state.turnIndex,
+                        stage: "approval_skipped",
+                        payload: [
+                            "risk": risk.rawValue,
+                            "reason": "full_access",
+                            "actions": actions.map { $0.dictionaryValue() }
+                        ]
+                    )
                 }
 
                 let executionResult = await execute(
@@ -1039,6 +1209,49 @@ final class ComputerUseAgentLoop {
     }
 }
 
+enum ComputerUseActionSequencer {
+    static func targetedKeyPresses(in actions: [ComputerUseAgentAction]) -> [ComputerUseAgentAction] {
+        var lastKeyboardTargetID = 0
+        var lastKeyboardTargetLabel = ""
+
+        return actions.map { action in
+            var copy = action
+            if shouldRememberKeyboardTarget(action) {
+                lastKeyboardTargetID = action.elementID
+                lastKeyboardTargetLabel = action.label
+            } else if shouldInheritKeyboardTarget(action),
+                      action.elementID == 0,
+                      lastKeyboardTargetID != 0 {
+                copy.elementID = lastKeyboardTargetID
+                if copy.label.nilIfBlank == nil {
+                    copy.label = lastKeyboardTargetLabel
+                }
+            }
+            return copy
+        }
+    }
+
+    private static func shouldRememberKeyboardTarget(_ action: ComputerUseAgentAction) -> Bool {
+        guard action.elementID != 0 else { return false }
+        switch action.normalizedAction {
+        case "focus", "type", "set_value", "select":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func shouldInheritKeyboardTarget(_ action: ComputerUseAgentAction) -> Bool {
+        guard action.normalizedAction == "press_key" else { return false }
+        switch action.key {
+        case "return", "enter", "tab":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 enum ComputerUseRiskPolicy {
     static func risk(for actions: [ComputerUseAgentAction], decisionText: String = "") -> IntentRisk {
         let text = ([decisionText] + actions.map(riskText))
@@ -1063,8 +1276,8 @@ enum ComputerUseRiskPolicy {
         return .low
     }
 
-    static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {
-        let text = observation.visibleText
+                static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {
+        let text = (observation.visibleText + (observation.webSemantics?.visibleText ?? []))
             .joined(separator: " ")
             .lowercased()
 
@@ -1080,6 +1293,54 @@ enum ComputerUseRiskPolicy {
         ]
 
         return phrases.first { text.contains($0) }
+    }
+
+    static func requiresApprovalEvenWithFullAccess(
+        for actions: [ComputerUseAgentAction],
+        decisionText: String = "",
+        observation: ComputerUseObservation
+    ) -> Bool {
+        var fragments: [String] = [decisionText]
+        if let appName = observation.appName {
+            fragments.append(appName)
+        }
+        if let windowTitle = observation.windowTitle {
+            fragments.append(windowTitle)
+        }
+        fragments.append(contentsOf: observation.visibleText)
+        fragments.append(contentsOf: observation.webSemantics?.visibleText ?? [])
+        fragments.append(contentsOf: actions.map(riskText))
+        let text = fragments.joined(separator: " ")
+        let words = Set(normalizedWords(in: text))
+
+        let alwaysAsk: Set<String> = [
+            "submit", "send", "sent", "delete", "remove", "trash",
+            "purchase", "buy", "pay", "payment", "checkout", "approve",
+            "archive", "upload", "share", "authorize", "login", "password",
+            "credential", "credentials", "otp", "mfa", "2fa", "oauth", "key"
+        ]
+        guard !words.isDisjoint(with: alwaysAsk) else {
+            return false
+        }
+
+        guard words.contains("send") || words.contains("sent") else {
+            return true
+        }
+
+        if let host = observation.webSemantics?.page.parsedURL?.host(percentEncoded: false)?.lowercased(),
+           host == "mail.google.com"
+            || host.hasSuffix(".mail.google.com")
+            || host == "outlook.office.com"
+            || host == "outlook.live.com"
+            || host.hasPrefix("mail.") {
+            return true
+        }
+
+        let mailContext: Set<String> = [
+            "email", "mail", "gmail", "outlook", "message", "compose",
+            "recipient", "recipients", "subject"
+        ]
+        return !words.isDisjoint(with: mailContext)
     }
 
     private static func riskText(for action: ComputerUseAgentAction) -> String {
