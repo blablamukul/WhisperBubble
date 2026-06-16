@@ -207,7 +207,7 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
-    ) -> ComputerUseObservation {
+    ) async -> ComputerUseObservation {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             computerUseTargetsByID = [:]
             return ComputerUseObservation(

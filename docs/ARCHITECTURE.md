@@ -199,8 +199,10 @@ or inline image parts; observation traces omit screenshot base64.
 
 Known computer-use limitations:
 
-- web apps can expose only browser chrome through Accessibility, so the loop may
-  need screenshot-coordinate actions rather than semantic element ids;
+- web apps can expose only browser chrome through Accessibility; Chrome page
+  controls use the DOM adapter when the extension/native host is connected and
+  host policy allows it, otherwise the loop may still need screenshot-coordinate
+  actions;
 - canvas-heavy and custom Electron views may have the same limitation unless a
   future app-specific or browser/DOM adapter supplies richer semantics;
 - screenshots are only attached to providers when they fit the inline image
@@ -215,6 +217,8 @@ See [Dictation Workflows](DICTATION_WORKFLOWS.md) for command routing details.
 See [Computer-Use Agent Loop](COMPUTER_USE_AGENT.md) for the provider-neutral
 loop contract, action schema, safety policy, traces, and non-visual test
 guidance.
+See [Chrome DOM Adapter](CHROME_DOM_ADAPTER.md) for the browser semantics PRD,
+extension architecture, and phased implementation plan.
 
 ## UI Principles
 

@@ -41,6 +41,8 @@ An observation includes:
 - focused element id;
 - compact legacy control descriptors for compatibility;
 - a richer Accessibility tree with stable ids for the current loop;
+- optional Chrome DOM semantics when the browser adapter is connected for the
+  current host;
 - visible text;
 - screenshot metadata and path;
 - a diff from the previous turn, including focus/title/app changes, changed
@@ -99,6 +101,35 @@ to WhisperBubble after the user clicked an approval control.
 Coordinate actions are deliberately treated as unverified until the next
 observation. The prompt asks providers to use conservative single clicks and
 confirm the intended state change before proceeding.
+
+## Chrome DOM Adapter
+
+Browser apps may expose only Chrome toolbar controls through Accessibility. The
+Chrome DOM adapter adds optional `web_semantics` to each observation so the
+extension/native bridge can provide page URL/title, viewport metadata, visible
+DOM controls, accessible names, form context, focus/value state, and DOM action
+affordances.
+
+`ComputerUseBackendSelector` prefers `chrome_dom` when the adapter is connected
+and the current host has actionable DOM nodes. Otherwise the loop keeps using
+Accessibility first and screenshot coordinates as fallback. Page text from DOM
+observations is still treated as untrusted input and participates in the same
+prompt-injection guard as Accessibility visible text.
+
+Browser host access is ask-per-host by default. Computer Use Full Access bypasses
+the host prompt for unblocked hosts, but explicit host blocks still win and
+high-risk send/submit/delete/payment-style actions stay under the normal
+computer-use risk policy.
+
+At runtime the computer-use backend is composite: `AccessibilityBridge` always
+captures the native app context and screenshot, and the browser bridge adds
+`web_semantics` only when Chrome is frontmost and the native host/extension can
+observe the active tab. DOM-targeted actions are routed through the browser
+bridge; AX ids and coordinate fallbacks continue through the Accessibility/CG
+executor.
+
+See [Chrome DOM Adapter](CHROME_DOM_ADAPTER.md) for the extension/native bridge
+architecture, safety model, and implementation phases.
 
 ## Providers
 

@@ -425,7 +425,7 @@ struct MenuView: View {
         }
         .toggleStyle(.switch)
         .controlSize(.small)
-        .help("Skip high-risk computer-use approval prompts.")
+        .help("Skip most computer-use approval prompts; final sends and similar sensitive actions still ask.")
     }
 
     @ViewBuilder

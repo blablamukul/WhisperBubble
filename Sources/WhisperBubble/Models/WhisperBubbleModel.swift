@@ -173,6 +173,11 @@ private struct PendingComputerUseApproval {
     let approval: PendingComputerUseAgentApproval
 }
 
+private struct PendingBrowserHostApproval {
+    let loop: ComputerUseAgentLoop
+    let approval: PendingComputerUseBrowserHostApproval
+}
+
 @MainActor
 final class WhisperBubbleModel: ObservableObject {
     @Published var mode: BubbleMode = .idle
@@ -204,6 +209,18 @@ final class WhisperBubbleModel: ObservableObject {
     @Published var computerUseStatus: ComputerUseStatus?
 
     let accessibilityBridge = AccessibilityBridge()
+    private lazy var browserBridge = ComputerUseBrowserBridge(
+        hostPolicyProvider: {
+            ComputerUseBrowserHostPolicyStore.load()
+        },
+        fullAccessProvider: { [weak self] in
+            self?.llmSettings.computerUseFullAccess ?? false
+        }
+    )
+    private lazy var computerUseBackend = ComputerUseBrowserAwareBackend(
+        accessibilityBackend: accessibilityBridge,
+        browserBackend: browserBridge
+    )
     var onShortcutChanged: ((HotKeyShortcut) -> Void)?
     var onShortcutRecordingChanged: ((Bool) -> Void)?
 
@@ -228,9 +245,11 @@ final class WhisperBubbleModel: ObservableObject {
     private var pendingEditableAction: DictationAction = .insert
     private var lastInsertion: LastInsertionRecord?
     private var pendingComputerUseApproval: PendingComputerUseApproval?
+    private var pendingBrowserHostApproval: PendingBrowserHostApproval?
 
     func prepare() {
         isAccessibilityTrusted = accessibilityBridge.isTrusted
+        browserBridge.start()
         refreshLaunchAtLoginStatus()
         refreshHealth()
 
@@ -573,6 +592,8 @@ final class WhisperBubbleModel: ObservableObject {
         editableTranscript = ""
         approvalRequest = nil
         pendingComputerUseApproval = nil
+        pendingBrowserHostApproval = nil
+        browserBridge.stop()
     }
 
     private func appendTranscriptDelta(_ delta: String) {
@@ -781,8 +802,8 @@ final class WhisperBubbleModel: ObservableObject {
                 activeComputerUseTask = completionTask
                 let loop = ComputerUseAgentLoop(
                     provider: GenericJSONComputerUseAgentProvider(settings: llmSettings, codexConfig: config),
-                    observer: accessibilityBridge,
-                    executor: accessibilityBridge,
+                    observer: computerUseBackend,
+                    executor: computerUseBackend,
                     configuration: loopConfiguration
                 )
                 let result = await loop.start(
@@ -980,6 +1001,28 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     func approvePendingAction() {
+        if let pendingBrowserHostApproval {
+            let loop = pendingBrowserHostApproval.loop
+            let approval = pendingBrowserHostApproval.approval
+            ComputerUseBrowserHostPolicyStore.allow(approval.host)
+            self.pendingBrowserHostApproval = nil
+            approvalRequest = nil
+            mode = .controllingApp
+            updateComputerUseStatus(stage: .resuming, turn: nil, detail: "Reading \(approval.host)")
+            Task {
+                let result = await loop.resumeAfterBrowserHostApproval(
+                    approval,
+                    eventHandler: { [weak self] event in
+                        self?.applyComputerUseLoopEvent(event)
+                    }
+                )
+                if self.handleComputerUseLoopResult(result, loop: loop) {
+                    self.scheduleClose(after: 1.1)
+                }
+            }
+            return
+        }
+
         guard let pendingComputerUseApproval else { return }
         let loop = pendingComputerUseApproval.loop
         let approval = pendingComputerUseApproval.approval
@@ -1010,6 +1053,10 @@ final class WhisperBubbleModel: ObservableObject {
 
     func cancelPendingApproval() {
         pendingComputerUseApproval = nil
+        if let pendingBrowserHostApproval {
+            ComputerUseBrowserHostPolicyStore.block(pendingBrowserHostApproval.approval.host)
+        }
+        pendingBrowserHostApproval = nil
         approvalRequest = nil
         computerUseStatus = nil
         setTranscript("", animated: false)
@@ -1379,6 +1426,28 @@ final class WhisperBubbleModel: ObservableObject {
             realtimeClient?.disconnect()
             realtimeClient = nil
             return false
+        case .browserHostApprovalRequired:
+            guard let approval = result.browserHostApproval else {
+                fail("Website approval was required, but no host was available.")
+                return false
+            }
+
+            pendingBrowserHostApproval = PendingBrowserHostApproval(
+                loop: loop,
+                approval: approval
+            )
+            approvalRequest = ApprovalRequest(
+                title: "Approve Website Access",
+                message: "WhisperBubble wants to read and control page elements in Chrome for \(approval.host).",
+                preview: approval.preview,
+                risk: .medium,
+                confirmTitle: "Allow",
+                cancelTitle: "Block"
+            )
+            mode = .awaitingApproval
+            realtimeClient?.disconnect()
+            realtimeClient = nil
+            return false
         case .askUser:
             computerUseStatus = nil
             blockComputerUse(result.question ?? result.summary)
@@ -1405,6 +1474,7 @@ final class WhisperBubbleModel: ObservableObject {
         realtimeClient = nil
         isPushActive = false
         pendingComputerUseApproval = nil
+        pendingBrowserHostApproval = nil
         approvalRequest = nil
         computerUseStatus = nil
         setTranscript(message, animated: true)

@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "WhisperBubble Browser Adapter",
+  "version": "0.1.0",
+  "description": "DOM semantics and tab control bridge for WhisperBubble computer-use workflows.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9CnSczyRQF/26ndgeih5rNP56dqbngRCjq+GwOqViXwiMGxQxtvqK1r5oRsGKNY7zhwrvfsBryGmh9bAuEXPSiOjddpXfdvymoX43N8OLZFfRWw/KoG3AEkVYr3ndEsjy5p07hX4KeMoKXHWUJ/Pw+qzm4YKhK7hJdjHebNPCLo2/UfTN3kmPaGMtkQf25yfr8RwNFBXabW2eaewmyYnzMl3FiU8OsGG5dWwZQmu7g3u5yPuMP95boSZbQH7PvMGWEMWPHKFZwOK79bfEmq1POFCHZ8MpXnaGWatoFBvL9zxMKNDxLnD90SHlvE12B3rTHDlGK2XsH6519SHIStrQwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "contentScript.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

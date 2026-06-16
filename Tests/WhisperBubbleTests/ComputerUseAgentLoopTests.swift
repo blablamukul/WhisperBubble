@@ -127,6 +127,145 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(observer.captureCount, 2)
     }
 
+    func testFullAccessStillPausesForFinalMailSend() async throws {
+        let gmailObservation = Self.observation(
+            webSemantics: ComputerUseWebSemanticObservation(
+                status: .connected,
+                page: Self.webPage(url: "https://mail.google.com/mail/u/0/#inbox"),
+                activeElementID: nil,
+                nodes: [],
+                visibleText: ["New Message", "To", "Subject", "Send"]
+            )
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            gmailObservation,
+            Self.observation(focusedElementID: 2)
+        ])
+        let sendAction = ComputerUseAgentAction(action: "click", elementID: 9, label: "Send")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [sendAction], summary: "", question: "", reason: "Send email"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Sent", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let paused = await loop.start(input: Self.input("send this email agent bubble")) { _ in }
+
+        XCTAssertEqual(paused.outcome, .approvalRequired)
+        XCTAssertEqual(paused.approval?.risk, .high)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+
+        let approval = try XCTUnwrap(paused.approval)
+        let resumed = await loop.resumeAfterApproval(approval) { _ in }
+
+        XCTAssertEqual(resumed.outcome, .done)
+        XCTAssertEqual(resumed.summary, "Sent")
+        XCTAssertEqual(executor.executedActions, [[sendAction]])
+    }
+
+    func testFullAccessStillPausesForIrreversibleSideEffects() async {
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation()
+        ])
+        let purchaseAction = ComputerUseAgentAction(action: "click", elementID: 9, label: "Purchase")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [purchaseAction], summary: "", question: "", reason: "Purchase")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let paused = await loop.start(input: Self.input("buy this agent bubble")) { _ in }
+
+        XCTAssertEqual(paused.outcome, .approvalRequired)
+        XCTAssertEqual(paused.approval?.risk, .high)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+    }
+
+    func testBrowserHostApprovalPausesAndCanResume() async throws {
+        let hostApprovalObservation = Self.observation(
+            webSemantics: ComputerUseWebSemanticObservation(
+                status: .hostApprovalRequired,
+                page: Self.webPage(url: "https://mail.google.com/mail/u/0/#inbox"),
+                activeElementID: nil,
+                nodes: [],
+                visibleText: ["Inbox"]
+            )
+        )
+        let allowedObservation = Self.observation(
+            webSemantics: ComputerUseWebSemanticObservation(
+                status: .connected,
+                page: Self.webPage(url: "https://mail.google.com/mail/u/0/#inbox"),
+                activeElementID: nil,
+                nodes: [
+                    ComputerUseWebSemanticNode(
+                        id: 7,
+                        stableKey: "button:Compose",
+                        role: "button",
+                        tag: "button",
+                        type: "",
+                        accessibleName: "Compose",
+                        label: "",
+                        placeholder: "",
+                        title: "",
+                        alt: "",
+                        textPreview: "Compose",
+                        valuePreview: "",
+                        rect: nil,
+                        cssVisibility: "visible",
+                        cssDisplay: "block",
+                        cssPointerEvents: "auto",
+                        isFocused: false,
+                        isChecked: false,
+                        isSelected: false,
+                        isDisabled: false,
+                        isReadOnly: false,
+                        isRequired: false,
+                        domPath: "body button",
+                        iframePath: "",
+                        shadowPath: "",
+                        nearbyText: [],
+                        formContext: [],
+                        actions: [.click]
+                    )
+                ],
+                visibleText: ["Compose"]
+            )
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            hostApprovalObservation,
+            allowedObservation
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Ready", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let paused = await loop.start(input: Self.input("open Gmail agent bubble")) { _ in }
+
+        XCTAssertEqual(paused.outcome, .browserHostApprovalRequired)
+        XCTAssertEqual(paused.browserHostApproval?.host, "mail.google.com")
+        XCTAssertTrue(provider.requests.isEmpty)
+
+        let approval = try XCTUnwrap(paused.browserHostApproval)
+        let resumed = await loop.resumeAfterBrowserHostApproval(approval) { _ in }
+
+        XCTAssertEqual(resumed.outcome, .done)
+        XCTAssertEqual(resumed.summary, "Ready")
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertEqual(provider.requests.first?.observation.webSemantics?.status, .connected)
+    }
+
     func testAskUserAndFailedProviderDecisionsStopWithoutExecuting() async {
         let askObserver = FakeComputerUseObserver(observations: [Self.observation()])
         let askProvider = FakeComputerUseProvider(decisions: [
@@ -429,6 +568,7 @@ final class ComputerUseAgentLoopTests: XCTestCase {
 
     private static func observation(
         focusedElementID: Int? = nil,
+        webSemantics: ComputerUseWebSemanticObservation? = nil,
         screenshot: ComputerUseScreenshot? = nil
     ) -> ComputerUseObservation {
         let node = ComputerUseAccessibilityNode(
@@ -469,8 +609,24 @@ final class ComputerUseAgentLoopTests: XCTestCase {
             ],
             nodes: [node],
             visibleText: ["Menu"],
+            webSemantics: webSemantics,
             screenshot: screenshot,
             diff: .empty
+        )
+    }
+
+    private static func webPage(url: String) -> ComputerUseWebPage {
+        ComputerUseWebPage(
+            url: url,
+            title: "Fixture",
+            isLoading: false,
+            viewport: ComputerUseWebViewport(
+                width: 1200,
+                height: 800,
+                scrollX: 0,
+                scrollY: 0,
+                deviceScaleFactor: 2
+            )
         )
     }
 }
@@ -511,7 +667,7 @@ private final class FakeComputerUseObserver: ComputerUseObserving {
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
-    ) -> ComputerUseObservation {
+    ) async -> ComputerUseObservation {
         let index = min(captureCount, observations.count - 1)
         captureCount += 1
         return observations[index]

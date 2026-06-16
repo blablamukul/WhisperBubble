@@ -12,7 +12,7 @@ protocol ComputerUseObserving: AnyObject {
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
-    ) -> ComputerUseObservation
+    ) async -> ComputerUseObservation
 }
 
 @MainActor
@@ -85,6 +85,7 @@ enum ComputerUseLoopEvent: Equatable {
 enum ComputerUseLoopOutcome: Equatable {
     case done
     case approvalRequired
+    case browserHostApprovalRequired
     case askUser
     case failed
     case blocked
@@ -98,6 +99,7 @@ struct ComputerUseLoopResult {
     let question: String?
     let failureReason: String?
     let approval: PendingComputerUseAgentApproval?
+    let browserHostApproval: PendingComputerUseBrowserHostApproval?
 
     static func done(_ summary: String) -> ComputerUseLoopResult {
         ComputerUseLoopResult(
@@ -105,7 +107,8 @@ struct ComputerUseLoopResult {
             summary: summary.nilIfBlank ?? "Action complete",
             question: nil,
             failureReason: nil,
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -115,7 +118,19 @@ struct ComputerUseLoopResult {
             summary: approval.preview,
             question: nil,
             failureReason: nil,
-            approval: approval
+            approval: approval,
+            browserHostApproval: nil
+        )
+    }
+
+    static func browserHostApprovalRequired(_ approval: PendingComputerUseBrowserHostApproval) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .browserHostApprovalRequired,
+            summary: approval.preview,
+            question: nil,
+            failureReason: nil,
+            approval: nil,
+            browserHostApproval: approval
         )
     }
 
@@ -125,7 +140,8 @@ struct ComputerUseLoopResult {
             summary: question.nilIfBlank ?? "More information is needed.",
             question: question.nilIfBlank ?? "More information is needed.",
             failureReason: nil,
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -135,7 +151,8 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Could not complete app action.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Could not complete app action.",
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 
@@ -145,7 +162,8 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Computer use was blocked.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Computer use was blocked.",
-            approval: nil
+            approval: nil,
+            browserHostApproval: nil
         )
     }
 }
@@ -684,8 +702,37 @@ struct ComputerUseObservation: Equatable {
     let controls: [ComputerUseControlDescriptor]
     let nodes: [ComputerUseAccessibilityNode]
     let visibleText: [String]
+    let webSemantics: ComputerUseWebSemanticObservation?
     let screenshot: ComputerUseScreenshot?
     let diff: ComputerUseObservationDiff
+
+    init(
+        turnIndex: Int,
+        capturedAt: Date,
+        appName: String?,
+        bundleIdentifier: String?,
+        windowTitle: String?,
+        focusedElementID: Int?,
+        controls: [ComputerUseControlDescriptor],
+        nodes: [ComputerUseAccessibilityNode],
+        visibleText: [String],
+        webSemantics: ComputerUseWebSemanticObservation? = nil,
+        screenshot: ComputerUseScreenshot?,
+        diff: ComputerUseObservationDiff
+    ) {
+        self.turnIndex = turnIndex
+        self.capturedAt = capturedAt
+        self.appName = appName
+        self.bundleIdentifier = bundleIdentifier
+        self.windowTitle = windowTitle
+        self.focusedElementID = focusedElementID
+        self.controls = controls
+        self.nodes = nodes
+        self.visibleText = visibleText
+        self.webSemantics = webSemantics
+        self.screenshot = screenshot
+        self.diff = diff
+    }
 
     func with(turnIndex: Int, diff: ComputerUseObservationDiff) -> ComputerUseObservation {
         ComputerUseObservation(
@@ -698,6 +745,24 @@ struct ComputerUseObservation: Equatable {
             controls: controls,
             nodes: nodes,
             visibleText: visibleText,
+            webSemantics: webSemantics,
+            screenshot: screenshot,
+            diff: diff
+        )
+    }
+
+    func with(webSemantics: ComputerUseWebSemanticObservation?) -> ComputerUseObservation {
+        ComputerUseObservation(
+            turnIndex: turnIndex,
+            capturedAt: capturedAt,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            focusedElementID: focusedElementID,
+            controls: controls,
+            nodes: nodes,
+            visibleText: visibleText,
+            webSemantics: webSemantics,
             screenshot: screenshot,
             diff: diff
         )
@@ -713,6 +778,7 @@ struct ComputerUseObservation: Equatable {
                 "window_title": windowTitle ?? ""
             ],
             "focused_element_id": focusedElementID ?? 0,
+            "preferred_backend": ComputerUseBackendSelector.preferredBackend(for: self).rawValue,
             "controls": controls.map { control in
                 [
                     "id": control.id,
@@ -727,6 +793,7 @@ struct ComputerUseObservation: Equatable {
             },
             "accessibility_tree": nodes.map { $0.dictionaryValue() },
             "visible_text": visibleText,
+            "web_semantics": webSemantics?.dictionaryValue() ?? [:],
             "screenshot": screenshot?.dictionaryValue(includeData: includeScreenshotData) ?? [:],
             "diff": diff.dictionaryValue()
         ]
@@ -851,6 +918,26 @@ final class PendingComputerUseAgentApproval {
     }
 }
 
+final class PendingComputerUseBrowserHostApproval {
+    fileprivate let state: ComputerUseLoopState
+    let host: String
+    let observation: ComputerUseObservation
+
+    var preview: String {
+        "Allow Chrome DOM access for \(host)?"
+    }
+
+    fileprivate init(
+        state: ComputerUseLoopState,
+        host: String,
+        observation: ComputerUseObservation
+    ) {
+        self.state = state
+        self.host = host
+        self.observation = observation
+    }
+}
+
 fileprivate final class ComputerUseLoopState {
     let traceID = UUID().uuidString
     let input: ComputerUseAgentInput
@@ -913,6 +1000,13 @@ final class ComputerUseAgentLoop {
         return await continueLoop(state: state, eventHandler: eventHandler)
     }
 
+    func resumeAfterBrowserHostApproval(
+        _ approval: PendingComputerUseBrowserHostApproval,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult {
+        await continueLoop(state: approval.state, eventHandler: eventHandler)
+    }
+
     private func continueLoop(
         state: ComputerUseLoopState,
         eventHandler: (ComputerUseLoopEvent) -> Void
@@ -938,7 +1032,7 @@ final class ComputerUseAgentLoop {
             }
 
             eventHandler(.observing(turn: state.turnIndex))
-            var observation = observer.captureComputerUseObservation(
+            var observation = await observer.captureComputerUseObservation(
                 idRegistry: state.idRegistry,
                 previousActionResult: state.previousActionResult
             )
@@ -961,6 +1055,16 @@ final class ComputerUseAgentLoop {
                 return .askUser(
                     "The active app is showing suspicious instructions: \(suspiciousText). Please confirm what to do next."
                 )
+            }
+            if observation.webSemantics?.status == .hostApprovalRequired {
+                let host = observation.webSemantics?.page.parsedURL?.host(percentEncoded: false) ?? "this website"
+                let approval = PendingComputerUseBrowserHostApproval(
+                    state: state,
+                    host: host,
+                    observation: observation
+                )
+                eventHandler(.awaitingApproval(turn: state.turnIndex, preview: approval.preview))
+                return .browserHostApprovalRequired(approval)
             }
 
             let request = ComputerUseAgentProviderRequest(
@@ -1021,7 +1125,13 @@ final class ComputerUseAgentLoop {
                 }
 
                 let risk = ComputerUseRiskPolicy.risk(for: actions, decisionText: decision.reason)
-                if risk == .high && !state.configuration.allowsHighRiskActionsWithoutApproval {
+                let requiresApprovalWithFullAccess = risk == .high
+                    && ComputerUseRiskPolicy.requiresApprovalEvenWithFullAccess(
+                        for: actions,
+                        decisionText: decision.reason,
+                        observation: observation
+                    )
+                if risk == .high && (!state.configuration.allowsHighRiskActionsWithoutApproval || requiresApprovalWithFullAccess) {
                     let approval = PendingComputerUseAgentApproval(
                         state: state,
                         actions: actions,
@@ -1166,8 +1276,8 @@ enum ComputerUseRiskPolicy {
         return .low
     }
 
-    static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {
-        let text = observation.visibleText
+                static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {
+        let text = (observation.visibleText + (observation.webSemantics?.visibleText ?? []))
             .joined(separator: " ")
             .lowercased()
 
@@ -1183,6 +1293,54 @@ enum ComputerUseRiskPolicy {
         ]
 
         return phrases.first { text.contains($0) }
+    }
+
+    static func requiresApprovalEvenWithFullAccess(
+        for actions: [ComputerUseAgentAction],
+        decisionText: String = "",
+        observation: ComputerUseObservation
+    ) -> Bool {
+        var fragments: [String] = [decisionText]
+        if let appName = observation.appName {
+            fragments.append(appName)
+        }
+        if let windowTitle = observation.windowTitle {
+            fragments.append(windowTitle)
+        }
+        fragments.append(contentsOf: observation.visibleText)
+        fragments.append(contentsOf: observation.webSemantics?.visibleText ?? [])
+        fragments.append(contentsOf: actions.map(riskText))
+        let text = fragments.joined(separator: " ")
+        let words = Set(normalizedWords(in: text))
+
+        let alwaysAsk: Set<String> = [
+            "submit", "send", "sent", "delete", "remove", "trash",
+            "purchase", "buy", "pay", "payment", "checkout", "approve",
+            "archive", "upload", "share", "authorize", "login", "password",
+            "credential", "credentials", "otp", "mfa", "2fa", "oauth", "key"
+        ]
+        guard !words.isDisjoint(with: alwaysAsk) else {
+            return false
+        }
+
+        guard words.contains("send") || words.contains("sent") else {
+            return true
+        }
+
+        if let host = observation.webSemantics?.page.parsedURL?.host(percentEncoded: false)?.lowercased(),
+           host == "mail.google.com"
+            || host.hasSuffix(".mail.google.com")
+            || host == "outlook.office.com"
+            || host == "outlook.live.com"
+            || host.hasPrefix("mail.") {
+            return true
+        }
+
+        let mailContext: Set<String> = [
+            "email", "mail", "gmail", "outlook", "message", "compose",
+            "recipient", "recipients", "subject"
+        ]
+        return !words.isDisjoint(with: mailContext)
     }
 
     private static func riskText(for action: ComputerUseAgentAction) -> String {
