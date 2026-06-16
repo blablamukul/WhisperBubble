@@ -11,6 +11,8 @@ struct BubbleView: View {
         Group {
             if model.mode == .editing {
                 editorContent(metrics: metrics)
+            } else if model.mode == .awaitingApproval {
+                approvalContent(metrics: metrics)
             } else {
                 statusContent(previewText: previewText, metrics: metrics)
             }
@@ -89,6 +91,51 @@ struct BubbleView: View {
         .padding(.vertical, metrics.verticalPadding)
     }
 
+    private func approvalContent(metrics: BubbleMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 9) {
+                SignalGlyph(level: model.level, mode: model.mode)
+                    .frame(width: 24, height: 24)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.approvalRequest?.title ?? title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(model.approvalRequest?.message ?? subtitle)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            Text(model.approvalRequest?.preview ?? model.previewTranscript)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button(model.approvalRequest?.cancelTitle ?? "Cancel") {
+                    model.cancelPendingApproval()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+
+                Button(model.approvalRequest?.confirmTitle ?? "Approve") {
+                    model.approvePendingAction()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+    }
+
     private func iconButton(_ systemName: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
@@ -126,10 +173,20 @@ struct BubbleView: View {
             "Cleared"
         case .filledForm:
             "Filled Form"
+        case .observingApp:
+            "Observing"
+        case .planningApp:
+            "Planning"
+        case .actingApp:
+            "Acting"
         case .controllingApp:
             "Controlling"
+        case .awaitingApproval:
+            "Approve Action"
         case .controlledApp:
             "Controlled App"
+        case .blocked:
+            "Blocked"
         case .copied:
             "Copied"
         case .copiedRevision:
@@ -175,10 +232,20 @@ struct BubbleView: View {
             return "Field cleared"
         case .filledForm:
             return "Fields filled"
+        case .observingApp:
+            return "Reading the active app"
+        case .planningApp:
+            return "Choosing the next step"
+        case .actingApp:
+            return "Taking action"
         case .controllingApp:
             return "Taking action"
+        case .awaitingApproval:
+            return model.approvalRequest?.preview ?? "Review before continuing"
         case .controlledApp:
             return "Action complete"
+        case .blocked(let message):
+            return message
         case .copied:
             return "Ready to paste"
         case .copiedRevision:
@@ -223,6 +290,18 @@ enum BubbleLayout {
             )
         }
 
+        if mode == .awaitingApproval {
+            let horizontalPadding: CGFloat = 16
+            return BubbleMetrics(
+                size: CGSize(width: 360, height: 158),
+                previewLineLimit: 3,
+                subtitleMaxWidth: 360 - horizontalPadding * 2,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: 13,
+                cornerRadius: 26
+            )
+        }
+
         let preview = previewSizingText(transcript: transcript, mode: mode)
         let lineLimit = lineLimit(for: preview)
         let size = size(for: lineLimit)
@@ -247,6 +326,9 @@ enum BubbleLayout {
         }
 
         if case .failed(let message) = mode {
+            return message
+        }
+        if case .blocked(let message) = mode {
             return message
         }
 
@@ -340,10 +422,20 @@ private struct SignalGlyph: View {
             "delete.left"
         case .filledForm:
             "list.bullet.rectangle.portrait"
+        case .observingApp:
+            "eye"
+        case .planningApp:
+            "point.topleft.down.curvedto.point.bottomright.up"
+        case .actingApp:
+            "cursorarrow.click.2"
         case .controllingApp:
             "cursorarrow.click.2"
+        case .awaitingApproval:
+            "checkmark.shield"
         case .controlledApp:
             "cursorarrow.rays"
+        case .blocked:
+            "hand.raised"
         case .copied:
             "doc.on.clipboard"
         case .copiedRevision:
@@ -363,6 +455,9 @@ private struct SignalGlyph: View {
 
     private var isFailure: Bool {
         if case .failed = mode {
+            return true
+        }
+        if case .blocked = mode {
             return true
         }
         return false

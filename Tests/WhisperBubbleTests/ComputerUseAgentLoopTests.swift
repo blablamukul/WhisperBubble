@@ -1,0 +1,459 @@
+import XCTest
+@testable import WhisperBubble
+
+@MainActor
+final class ComputerUseAgentLoopTests: XCTestCase {
+    func testLoopStopsOnDone() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .done,
+                actions: [],
+                summary: "Finished",
+                question: "",
+                reason: ""
+            )
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Finished")
+        XCTAssertEqual(observer.captureCount, 1)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+    }
+
+    func testLoopExecutesActionsThenReobserves() async {
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(focusedElementID: 1),
+            Self.observation(focusedElementID: 2)
+        ])
+        let action = ComputerUseAgentAction(action: "click", elementID: 1, label: "Menu")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [action], summary: "", question: "", reason: "Open menu"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Done", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(observer.captureCount, 2)
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertEqual(provider.requests.last?.previousActionResult?.completedActions, 1)
+        XCTAssertEqual(executor.executedActions, [[action]])
+    }
+
+    func testMaxTurnGuardStopsLoop() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [ComputerUseAgentAction(action: "click", elementID: 1, label: "Next")],
+                summary: "",
+                question: "",
+                reason: ""
+            )
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(maxTurns: 1, maxActionCount: 10, timeoutSeconds: 30)
+        )
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .maxTurnsReached)
+        XCTAssertEqual(observer.captureCount, 1)
+        XCTAssertEqual(executor.executedActions.count, 1)
+    }
+
+    func testHighRiskActionPausesForApprovalAndCanResume() async throws {
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(),
+            Self.observation(focusedElementID: 2)
+        ])
+        let riskyAction = ComputerUseAgentAction(action: "click", elementID: 9, label: "Confirm booking")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [riskyAction], summary: "", question: "", reason: "Confirm"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Booked", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let paused = await loop.start(input: Self.input("book a flight to Delhi next Friday agent bubble")) { _ in }
+
+        XCTAssertEqual(paused.outcome, .approvalRequired)
+        XCTAssertEqual(paused.approval?.risk, .high)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+
+        let approval = try XCTUnwrap(paused.approval)
+        let resumed = await loop.resumeAfterApproval(approval) { _ in }
+
+        XCTAssertEqual(resumed.outcome, .done)
+        XCTAssertEqual(resumed.summary, "Booked")
+        XCTAssertEqual(executor.executedActions, [[riskyAction]])
+        XCTAssertEqual(observer.captureCount, 2)
+    }
+
+    func testAskUserAndFailedProviderDecisionsStopWithoutExecuting() async {
+        let askObserver = FakeComputerUseObserver(observations: [Self.observation()])
+        let askProvider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .askUser, actions: [], summary: "", question: "Which account?", reason: "")
+        ])
+        let askExecutor = FakeComputerUseExecutor()
+        let askLoop = ComputerUseAgentLoop(provider: askProvider, observer: askObserver, executor: askExecutor)
+
+        let askResult = await askLoop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(askResult.outcome, .askUser)
+        XCTAssertEqual(askResult.question, "Which account?")
+        XCTAssertTrue(askExecutor.executedActions.isEmpty)
+
+        let failObserver = FakeComputerUseObserver(observations: [Self.observation()])
+        let failProvider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .failed, actions: [], summary: "", question: "", reason: "No matching control")
+        ])
+        let failExecutor = FakeComputerUseExecutor()
+        let failLoop = ComputerUseAgentLoop(provider: failProvider, observer: failObserver, executor: failExecutor)
+
+        let failResult = await failLoop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(failResult.outcome, .failed)
+        XCTAssertEqual(failResult.failureReason, "No matching control")
+        XCTAssertTrue(failExecutor.executedActions.isEmpty)
+    }
+
+    func testProviderJSONDecodingSupportsActionsAndLegacySteps() throws {
+        let decision = try ComputerUseAgentDecision.decodeJSON(
+            """
+            {
+              "status": "actions",
+              "summary": "",
+              "question": "",
+              "reason": "Open dropdown",
+              "actions": [
+                {
+                  "action": "doubleclick",
+                  "element_id": 12,
+                  "label": "Card type",
+                  "text": "",
+                  "value": "",
+                  "key": "",
+                  "direction": "",
+                  "x": 0,
+                  "y": 0,
+                  "dx": 0,
+                  "dy": 0,
+                  "seconds": 0,
+                  "path": []
+                }
+              ]
+            }
+            """
+        )
+
+        XCTAssertEqual(decision.kind, .actions)
+        XCTAssertEqual(decision.actions.first?.action, "double_click")
+        XCTAssertEqual(decision.actions.first?.elementID, 12)
+
+        let legacy = try ComputerUseAgentDecision.decodeJSON(
+            """
+            {
+              "steps": [
+                {
+                  "action": "press",
+                  "control_id": 0,
+                  "label": "",
+                  "value": "",
+                  "key": "Enter",
+                  "direction": ""
+                }
+              ]
+            }
+            """
+        )
+
+        XCTAssertEqual(legacy.kind, .actions)
+        XCTAssertEqual(legacy.actions.first?.action, "press_key")
+        XCTAssertEqual(legacy.actions.first?.key, "return")
+    }
+
+    func testOpenAIResponsesOutputTextKeepsDuplicateMessagesAsOneCandidate() throws {
+        let decisionJSON = """
+        {"status":"actions","actions":[{"action":"focus","element_id":65,"label":"Address and search bar","text":"","value":"","key":"","direction":"","x":0,"y":0,"dx":0,"dy":0,"seconds":0,"path":[]}],"summary":"","question":"","reason":"Search from the address bar."}
+        """
+        let response: [String: Any] = [
+            "output": [
+                [
+                    "type": "reasoning",
+                    "summary": []
+                ],
+                [
+                    "type": "message",
+                    "phase": "commentary",
+                    "content": [
+                        [
+                            "type": "output_text",
+                            "text": decisionJSON
+                        ]
+                    ]
+                ],
+                [
+                    "type": "message",
+                    "phase": "final_answer",
+                    "content": [
+                        [
+                            "type": "output_text",
+                            "text": decisionJSON
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let candidates = OpenAIResponsesOutputTextDecoder.candidates(from: response)
+
+        XCTAssertEqual(candidates, [decisionJSON])
+        let decision = try ComputerUseAgentDecision.decodeJSON(candidates[0])
+        XCTAssertEqual(decision.kind, .actions)
+        XCTAssertEqual(decision.actions.first?.elementID, 65)
+    }
+
+    func testOpenAIResponsesOutputTextPrefersFinalAnswerCandidate() {
+        let decisionJSON = """
+        {"status":"done","actions":[],"summary":"Done","question":"","reason":""}
+        """
+        let response: [String: Any] = [
+            "output": [
+                [
+                    "type": "message",
+                    "phase": "commentary",
+                    "content": [
+                        [
+                            "type": "output_text",
+                            "text": "working"
+                        ]
+                    ]
+                ],
+                [
+                    "type": "message",
+                    "phase": "final_answer",
+                    "content": [
+                        [
+                            "type": "output_text",
+                            "text": decisionJSON
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        XCTAssertEqual(OpenAIResponsesOutputTextDecoder.candidates(from: response).first, decisionJSON)
+    }
+
+    func testOpenAIComputerUseAgentInputAttachesScreenshotAsImagePart() {
+        let request = Self.providerRequestWithScreenshot(base64Data: "abc123")
+
+        let input = ComputerUseAgentPromptBuilder.openAIResponsesInput(for: request)
+        let content = input.first?["content"] as? [[String: Any]]
+        let textPart = content?.first(where: { $0["type"] as? String == "input_text" })
+        let imagePart = content?.first(where: { $0["type"] as? String == "input_image" })
+
+        XCTAssertEqual(input.first?["role"] as? String, "user")
+        XCTAssertNotNil(textPart)
+        XCTAssertFalse((textPart?["text"] as? String ?? "").contains("abc123"))
+        XCTAssertEqual(
+            imagePart?["image_url"] as? String,
+            "data:image/jpeg;base64,abc123"
+        )
+    }
+
+    func testGeminiComputerUseAgentInputAttachesScreenshotAsInlineDataPart() {
+        let request = Self.providerRequestWithScreenshot(base64Data: "xyz789")
+
+        let parts = ComputerUseAgentPromptBuilder.geminiParts(for: request)
+        let textPart = parts.first?["text"] as? String
+        let imagePart = parts.compactMap { $0["inlineData"] as? [String: String] }.first
+
+        XCTAssertFalse((textPart ?? "").contains("xyz789"))
+        XCTAssertEqual(imagePart?["mimeType"], "image/jpeg")
+        XCTAssertEqual(imagePart?["data"], "xyz789")
+    }
+
+    func testActionNormalizationAndKeyMapping() {
+        XCTAssertEqual(
+            ComputerUseAgentAction(action: "set value", elementID: 3, text: "Alice")
+                .normalized()?.action,
+            "set_value"
+        )
+        XCTAssertEqual(
+            ComputerUseAgentAction(action: "press", key: "Arrow Down")
+                .normalized()?.key,
+            "down"
+        )
+        XCTAssertEqual(
+            ComputerUseAgentAction(action: "double-click")
+                .normalized()?.action,
+            "double_click"
+        )
+    }
+
+    func testStableElementIDRegistryKeepsIDsWithinLoop() {
+        let registry = ComputerUseElementIDRegistry()
+        let first = registry.stableID(for: "AXButton|submit|x:1 y:2 w:3 h:4|0.1")
+        let second = registry.stableID(for: "AXButton|submit|x:1 y:2 w:3 h:4|0.1")
+        let third = registry.stableID(for: "AXButton|cancel|x:5 y:2 w:3 h:4|0.2")
+
+        XCTAssertEqual(first, second)
+        XCTAssertNotEqual(first, third)
+    }
+
+    private static func input(_ text: String = "select credit card type dropdown computer bubble") -> ComputerUseAgentInput {
+        ComputerUseAgentInput(
+            rawTranscript: text,
+            commandWord: "bubble",
+            appContext: AppContext(
+                name: "Safari",
+                bundleIdentifier: "com.apple.Safari",
+                processIdentifier: nil
+            )
+        )
+    }
+
+    private static func providerRequestWithScreenshot(base64Data: String) -> ComputerUseAgentProviderRequest {
+        ComputerUseAgentProviderRequest(
+            goal: "book a flight to Delhi next Friday agent bubble",
+            commandWord: "bubble",
+            turnIndex: 0,
+            maxTurns: 8,
+            appContext: AppContext(
+                name: "Chrome",
+                bundleIdentifier: "com.google.Chrome",
+                processIdentifier: nil
+            ),
+            observation: Self.observation(
+                screenshot: ComputerUseScreenshot(
+                    path: "/tmp/screen.jpg",
+                    mimeType: "image/jpeg",
+                    base64Data: base64Data,
+                    width: 1200,
+                    height: 800
+                )
+            ),
+            previousActionResult: nil
+        )
+    }
+
+    private static func observation(
+        focusedElementID: Int? = nil,
+        screenshot: ComputerUseScreenshot? = nil
+    ) -> ComputerUseObservation {
+        let node = ComputerUseAccessibilityNode(
+            id: focusedElementID ?? 1,
+            parentID: nil,
+            depth: 0,
+            role: "AXButton",
+            label: "Menu",
+            title: "Menu",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:1 y:2 w:100 h:30",
+            isFocused: focusedElementID != nil,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            windowTitle: "Example",
+            focusedElementID: focusedElementID,
+            controls: [
+                ComputerUseControlDescriptor(
+                    id: node.id,
+                    label: node.label,
+                    role: node.role,
+                    valuePreview: node.valuePreview,
+                    frameDescription: node.frameDescription,
+                    nearbyText: [],
+                    isSettable: node.isSettable,
+                    actions: node.actions
+                )
+            ],
+            nodes: [node],
+            visibleText: ["Menu"],
+            screenshot: screenshot,
+            diff: .empty
+        )
+    }
+}
+
+@MainActor
+private final class FakeComputerUseProvider: ComputerUseAgentProvider {
+    var decisions: [ComputerUseAgentDecision]
+    private(set) var requests: [ComputerUseAgentProviderRequest] = []
+
+    init(decisions: [ComputerUseAgentDecision]) {
+        self.decisions = decisions
+    }
+
+    func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision {
+        requests.append(request)
+        guard !decisions.isEmpty else {
+            return ComputerUseAgentDecision(
+                kind: .done,
+                actions: [],
+                summary: "Done",
+                question: "",
+                reason: ""
+            )
+        }
+        return decisions.removeFirst()
+    }
+}
+
+@MainActor
+private final class FakeComputerUseObserver: ComputerUseObserving {
+    let observations: [ComputerUseObservation]
+    private(set) var captureCount = 0
+
+    init(observations: [ComputerUseObservation]) {
+        self.observations = observations
+    }
+
+    func captureComputerUseObservation(
+        idRegistry: ComputerUseElementIDRegistry,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) -> ComputerUseObservation {
+        let index = min(captureCount, observations.count - 1)
+        captureCount += 1
+        return observations[index]
+    }
+}
+
+@MainActor
+private final class FakeComputerUseExecutor: ComputerUseActionExecuting {
+    private(set) var executedActions: [[ComputerUseAgentAction]] = []
+
+    func executeComputerUseActions(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) async -> ComputerUseActionExecutionBatch {
+        executedActions.append(actions)
+        return ComputerUseActionExecutionBatch(
+            results: actions.map {
+                ComputerUseActionExecutionResult(action: $0, succeeded: true, message: "OK")
+            }
+        )
+    }
+}

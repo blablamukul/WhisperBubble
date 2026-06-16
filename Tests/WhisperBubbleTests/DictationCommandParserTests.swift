@@ -33,6 +33,7 @@ final class DictationCommandParserTests: XCTestCase {
         )
 
         XCTAssertEqual(result.text, "make this warmer and sweeter")
+        XCTAssertEqual(result.requestedMode, .rewriteSelection)
         XCTAssertTrue(result.wantsSelectionRewrite)
     }
 
@@ -44,6 +45,7 @@ final class DictationCommandParserTests: XCTestCase {
         )
 
         XCTAssertEqual(result.text, "make this warmer and sweeter")
+        XCTAssertEqual(result.requestedMode, .rewriteSelection)
         XCTAssertTrue(result.wantsSelectionRewrite)
     }
 
@@ -213,6 +215,18 @@ final class DictationCommandParserTests: XCTestCase {
         XCTAssertEqual(result.text, "select India from country")
         XCTAssertTrue(result.usedCommand)
         XCTAssertFalse(result.allowsLastInsertRevisionFallback)
+    }
+
+    func testAgentCommandRoutesToAppControlPlanner() {
+        let result = DictationCommandParser.parse(
+            "book a flight to Delhi next Friday agent bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "book a flight to Delhi next Friday")
+        XCTAssertTrue(result.usedCommand)
     }
 
     func testActionVerbWithCommandWordRoutesToAppControlPlanner() {

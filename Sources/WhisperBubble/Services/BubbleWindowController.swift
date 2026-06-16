@@ -81,7 +81,7 @@ final class BubbleWindowController: BubblePresenting {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.ignoresMouseEvents = model.mode != .editing
+        window.ignoresMouseEvents = !isInteractive(mode: model.mode)
         window.hidesOnDeactivate = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -135,13 +135,17 @@ final class BubbleWindowController: BubblePresenting {
 
     private func updateInteractivity(for mode: BubbleMode) {
         guard let window else { return }
-        let isEditing = mode == .editing
-        window.ignoresMouseEvents = !isEditing
+        let isInteractive = isInteractive(mode: mode)
+        window.ignoresMouseEvents = !isInteractive
 
-        if isEditing {
+        if isInteractive {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
         }
+    }
+
+    private func isInteractive(mode: BubbleMode) -> Bool {
+        mode == .editing || mode == .awaitingApproval
     }
 
     private func positionFrame(for bubbleSize: CGSize) -> CGRect {

@@ -1,0 +1,122 @@
+# Computer-Use Agent Loop
+
+WhisperBubble owns the computer-use agent loop instead of delegating the whole
+workflow to one model provider. Providers decide the next turn; the app owns
+observation, safety, approval, local execution, tracing, and stop conditions.
+That keeps OpenAI/Azure, Gemini, and future adapters behind the same runtime
+contract.
+
+## Runtime Flow
+
+Computer-use commands are routed by `IntentRouter` and then handled by
+`ComputerUseAgentLoop`, except for local URL shortcuts such as
+`go to apple.com computer bubble`.
+
+Each loop turn:
+
+1. Captures an observation from `AccessibilityBridge`.
+2. Sends the goal, app context, observation, and previous action result to the
+   configured computer-use provider.
+3. Receives one provider-neutral decision: `actions`, `ask_user`, `done`, or
+   `failed`.
+4. Checks risk before execution.
+5. Executes local actions through Accessibility first, with event fallbacks.
+6. Captures the next observation and repeats.
+
+The default loop guardrails are eight turns, thirty actions, and ninety seconds.
+High-risk action turns pause in the native approval bubble before execution.
+
+## Observation Contract
+
+An observation includes:
+
+- frontmost app name, bundle id, and window title;
+- focused element id;
+- compact legacy control descriptors for compatibility;
+- a richer Accessibility tree with stable ids for the current loop;
+- visible text;
+- screenshot metadata and path;
+- a diff from the previous turn, including focus/title/app changes, changed
+  values, modal appearance, and previous action summary.
+
+Screenshots are runtime context and trace artifacts. They are not a visual QA
+requirement; normal verification should stay non-visual unless the user
+explicitly asks otherwise.
+
+## Action Contract
+
+Provider actions normalize into `ComputerUseAgentAction`:
+
+- `click`
+- `double_click`
+- `focus`
+- `type`
+- `set_value`
+- `select`
+- `press_key`
+- `scroll`
+- `wait`
+- `drag`
+- `screenshot`
+- `observe`
+
+Actions may target an `element_id`, coordinates, text/value, key, direction,
+scroll delta, wait seconds, or drag path depending on the action. Execution
+prefers semantic Accessibility operations such as press, focus, set value, and
+show menu. Coordinate clicks, pasteboard typing, key events, drags, waits, and
+scroll events are fallbacks.
+
+## Providers
+
+The active provider is selected from the menu's computer-use model settings.
+The generic JSON provider is the current implementation:
+
+- OpenAI/Azure uses the Responses-style JSON request with `reasoning.effort`.
+- Gemini uses `generationConfig.thinkingConfig.thinkingLevel`.
+
+The loop is designed so an OpenAI-native `computer` tool adapter can be added
+without moving observation, approval, traces, or local execution out of the app.
+
+## Safety
+
+Risk is checked at the action turn, not only when the original command is
+routed. High-risk words and actions include submit, send, delete, purchase, buy,
+pay, order, book, checkout, confirm, approve, upload, share, authorize, login,
+password, credential, OTP, MFA, and 2FA.
+
+The loop pauses for approval on high-risk turns. If visible text looks like a
+prompt injection, for example `ignore previous instructions` or `system prompt`,
+the loop asks the user before continuing.
+
+## Traces
+
+Computer-use loop traces are written to:
+
+```text
+~/Library/Application Support/com.mukul.WhisperBubble/ComputerUseTraces
+```
+
+Trace entries include observations, provider decisions, approval pauses, and
+execution results. Screenshots are stored under the `Screenshots` subdirectory.
+The trace store prunes old JSON entries and screenshots automatically.
+
+## Non-Visual Verification
+
+Use SwiftPM tests with a fresh scratch path to avoid stale build artifacts:
+
+```bash
+scratch="/tmp/whisperbubble-test-build-$(date +%s)"
+swift test --scratch-path "$scratch"
+```
+
+The most relevant focused suites are:
+
+```bash
+swift test --scratch-path "$scratch" --filter ComputerUseAgentLoopTests
+swift test --scratch-path "$scratch" --filter ComputerUsePlanRepairTests
+swift test --scratch-path "$scratch" --filter IntentRouterTests
+swift test --scratch-path "$scratch" --filter LLMSettingsTests
+```
+
+Do not use visual/browser/manual screenshot QA unless a user explicitly asks for
+it.

@@ -83,7 +83,8 @@ enum DictationCommandParser {
             ["computer", token],
             ["control", token],
             ["action", token],
-            ["act", token]
+            ["act", token],
+            ["agent", token]
         ]
         for suffix in computerUseSuffixes where hasSuffix(suffix, in: trimmed) {
             return result(
@@ -169,21 +170,25 @@ enum DictationCommandParser {
 
         if hasSuffix([token], in: trimmed), normalizedWords(in: trimmed).count > 1 {
             let textWithoutToken = removingSuffix(1, from: trimmed)
+            let wantsSelectionRewrite = looksLikeSelectionRewriteInstruction(textWithoutToken)
             return result(
                 text: textWithoutToken,
                 action: .insert,
                 usedCommand: true,
-                wantsSelectionRewrite: looksLikeSelectionRewriteInstruction(textWithoutToken),
+                requestedMode: wantsSelectionRewrite ? .rewriteSelection : nil,
+                wantsSelectionRewrite: wantsSelectionRewrite,
                 wantsLastInsertRevision: looksLikeLastInsertRevisionInstruction(textWithoutToken),
                 allowsLastInsertRevisionFallback: true
             )
         }
 
+        let wantsSelectionRewrite = looksLikeSelectionRewriteInstruction(trimmed)
         return result(
             text: trimmed,
             action: .insert,
             usedCommand: false,
-            wantsSelectionRewrite: looksLikeSelectionRewriteInstruction(trimmed)
+            requestedMode: wantsSelectionRewrite ? .rewriteSelection : nil,
+            wantsSelectionRewrite: wantsSelectionRewrite
         )
     }
 
@@ -193,7 +198,7 @@ enum DictationCommandParser {
         let leadingVerbs: Set<String> = [
             "make", "rewrite", "rephrase", "shorten", "expand", "summarize",
             "turn", "convert", "change", "fix", "improve", "polish", "clean",
-            "simplify", "sweeten", "warm", "soften"
+            "simplify", "sweeten", "warm", "soften", "translate"
         ]
         guard leadingVerbs.contains(first) else { return false }
         return words.contains("this")
@@ -231,7 +236,7 @@ enum DictationCommandParser {
         let leadingVerbs: Set<String> = [
             "click", "press", "tap", "select", "choose", "open", "close",
             "focus", "scroll", "check", "uncheck", "toggle", "type",
-            "fill", "set", "pick"
+            "fill", "set", "pick", "delete", "book"
         ]
         if leadingVerbs.contains(first) {
             return true

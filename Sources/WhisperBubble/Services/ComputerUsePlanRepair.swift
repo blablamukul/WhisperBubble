@@ -75,6 +75,28 @@ enum ComputerUsePlanRepair {
         transcript: String,
         controls: [ComputerUseControlDescriptor]
     ) -> ComputerUseStep {
+        if step.action == "select",
+           step.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let explicitTarget = step.controlID > 0
+                ? controls.first(where: { $0.id == step.controlID })
+                : nil
+            guard let target = explicitTarget ?? bestControl(
+                for: step.label.nilIfEmpty ?? transcript,
+                in: controls,
+                preferredRoles: selectorRoles
+            ) else {
+                return step
+            }
+            return ComputerUseStep(
+                action: "click",
+                controlID: target.id,
+                label: target.displayLabel,
+                value: "",
+                key: "",
+                direction: ""
+            )
+        }
+
         guard step.controlID == 0 else { return step }
 
         let preferredRoles: Set<String>
@@ -155,8 +177,8 @@ enum ComputerUsePlanRepair {
 
     private static func openOrClickIntent(from transcript: String) -> (target: String, prefersSelector: Bool)? {
         let patterns = [
-            #"(?:open|click|press|tap)\s+(?:the\s+)?(.+?)(?:\s+(dropdown|drop down|menu|select))?$"#,
-            #"(?:open|click|press|tap)\s+(?:the\s+)?(.+?)(?:\s+(button|field|input))?$"#
+            #"(?:open|click|press|tap|select|choose|pick)\s+(?:the\s+)?(.+?)(?:\s+(dropdown|drop down|menu|select))?$"#,
+            #"(?:open|click|press|tap|select|choose|pick)\s+(?:the\s+)?(.+?)(?:\s+(button|field|input))?$"#
         ]
 
         for pattern in patterns {
@@ -270,7 +292,7 @@ enum ComputerUsePlanRepair {
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let suffixPattern = #"\s*(?:(?:computer|control|action|act|form)\s+)?bubble\.?\s*$"#
+        let suffixPattern = #"\s*(?:(?:computer|control|action|act|agent|form)\s+)?bubble\.?\s*$"#
         cleaned = cleaned.replacingOccurrences(
             of: suffixPattern,
             with: "",

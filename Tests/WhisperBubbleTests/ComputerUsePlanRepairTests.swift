@@ -61,6 +61,30 @@ final class ComputerUsePlanRepairTests: XCTestCase {
         XCTAssertEqual(repaired, steps)
     }
 
+    func testRepairsBareSelectDropdownIntoClick() {
+        let repaired = ComputerUsePlanRepair.repairedSteps(
+            for: [
+                step(action: "select", controlID: 0, label: "Credit Card Type", value: "")
+            ],
+            rawTranscript: "select credit card type dropdown computer bubble",
+            visibleControls: [
+                control(
+                    id: 31,
+                    label: "Credit Card Type",
+                    role: "AXPopUpButton",
+                    valuePreview: "Select card type",
+                    frame: "x:555 y:307 w:201 h:27",
+                    nearbyText: ["Credit Card Type"],
+                    actions: ["AXPress", "AXShowMenu"]
+                )
+            ]
+        )
+
+        XCTAssertEqual(repaired, [
+            step(action: "click", controlID: 31, label: "Credit Card Type")
+        ])
+    }
+
     private func formControls() -> [ComputerUseControlDescriptor] {
         [
             control(

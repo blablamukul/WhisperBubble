@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import Combine
 import Foundation
 import OSLog
@@ -21,8 +22,13 @@ enum BubbleMode: Equatable {
     case previousField
     case cleared
     case filledForm
+    case observingApp
+    case planningApp
+    case actingApp
     case controllingApp
+    case awaitingApproval
     case controlledApp
+    case blocked(String)
     case copied
     case copiedRevision
     case cancelled
@@ -56,10 +62,20 @@ enum BubbleMode: Equatable {
             "Cleared"
         case .filledForm:
             "Filled Form"
+        case .observingApp:
+            "Observing"
+        case .planningApp:
+            "Planning"
+        case .actingApp:
+            "Acting"
         case .controllingApp:
             "Controlling"
+        case .awaitingApproval:
+            "Approve Action"
         case .controlledApp:
             "Controlled App"
+        case .blocked:
+            "Blocked"
         case .copied:
             "Copied"
         case .copiedRevision:
@@ -102,6 +118,20 @@ private struct LastInsertionRecord: Equatable {
     let createdAt: Date
 }
 
+struct ApprovalRequest: Equatable {
+    let title: String
+    let message: String
+    let preview: String
+    let risk: IntentRisk
+    let confirmTitle: String
+    let cancelTitle: String
+}
+
+private struct PendingComputerUseApproval {
+    let loop: ComputerUseAgentLoop
+    let approval: PendingComputerUseAgentApproval
+}
+
 @MainActor
 final class WhisperBubbleModel: ObservableObject {
     @Published var mode: BubbleMode = .idle
@@ -126,6 +156,10 @@ final class WhisperBubbleModel: ObservableObject {
     @Published var launchAtLoginEnabled: Bool = LaunchAtLoginService.isEnabled
     @Published var launchAtLoginStatus: String = LaunchAtLoginService.statusLabel
     @Published var setupDismissed: Bool = DictationSettingsStore.loadSetupDismissed()
+    @Published var tutorialVisible: Bool = !DictationSettingsStore.loadTutorialDismissed()
+    @Published var tutorialPageIndex: Int = 0
+    @Published var approvalRequest: ApprovalRequest?
+    @Published var computerUseLLMHealth: HealthState = .warning("Not tested")
 
     let accessibilityBridge = AccessibilityBridge()
     var onShortcutChanged: ((HotKeyShortcut) -> Void)?
@@ -145,9 +179,11 @@ final class WhisperBubbleModel: ObservableObject {
     private var pendingSelectedText: String?
     private var pendingAppContext: AppContext?
     private var pendingFocusedFrame: CGRect?
+    private var pendingFocusedTextElement: AXUIElement?
     private var completionBehavior: CompletionBehavior = .insertImmediately
     private var pendingEditableAction: DictationAction = .insert
     private var lastInsertion: LastInsertionRecord?
+    private var pendingComputerUseApproval: PendingComputerUseApproval?
 
     func prepare() {
         isAccessibilityTrusted = accessibilityBridge.isTrusted
@@ -266,6 +302,36 @@ final class WhisperBubbleModel: ObservableObject {
         llmTestHealth = .warning("Not tested")
     }
 
+    func setComputerUseProvider(_ newValue: LLMProviderKind) {
+        llmSettings.computerUseProvider = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setAzureComputerUseModelName(_ newValue: String) {
+        llmSettings.azureComputerUseModelName = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setGeminiComputerUseModelName(_ newValue: String) {
+        llmSettings.geminiComputerUseModelName = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setAzureComputerUseReasoningEffort(_ newValue: OpenAIReasoningEffort) {
+        llmSettings.azureComputerUseReasoningEffort = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setGeminiComputerUseThinkingLevel(_ newValue: GeminiThinkingLevel) {
+        llmSettings.geminiComputerUseThinkingLevel = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
     func setGeminiAPIKey(_ newValue: String) {
         llmSettings.geminiAPIKey = newValue
         LLMSettingsStore.save(llmSettings)
@@ -289,9 +355,45 @@ final class WhisperBubbleModel: ObservableObject {
         }
     }
 
+    func testComputerUseLLM() {
+        computerUseLLMHealth = .checking("Testing")
+        let service = LLMService(settings: llmSettings, codexConfig: config)
+        Task {
+            do {
+                let result = try await service.testComputerUseAgent()
+                await MainActor.run {
+                    self.computerUseLLMHealth = .ready(Self.shortStatus(result))
+                }
+            } catch {
+                await MainActor.run {
+                    self.computerUseLLMHealth = .warning(Self.shortStatus(error.localizedDescription))
+                }
+            }
+        }
+    }
+
     func dismissSetupChecklist() {
         setupDismissed = true
         DictationSettingsStore.saveSetupDismissed(true)
+    }
+
+    func advanceTutorial() {
+        guard tutorialPageIndex < TutorialPage.pages.count - 1 else {
+            dismissTutorial()
+            return
+        }
+        tutorialPageIndex += 1
+    }
+
+    func dismissTutorial() {
+        tutorialVisible = false
+        tutorialPageIndex = 0
+        DictationSettingsStore.saveTutorialDismissed(true)
+    }
+
+    func showTutorial() {
+        tutorialPageIndex = 0
+        tutorialVisible = true
     }
 
     private func refreshLaunchAtLoginStatus() {
@@ -329,6 +431,7 @@ final class WhisperBubbleModel: ObservableObject {
 
         let targetFrame = accessibilityBridge.focusedElementFrame()
         pendingFocusedFrame = targetFrame
+        pendingFocusedTextElement = accessibilityBridge.focusedTextElement()
         pendingSelectedText = accessibilityBridge.selectedText()
         pendingAppContext = accessibilityBridge.frontmostAppContext()
         focusHealth = focusedTextTargetHealth()
@@ -415,6 +518,8 @@ final class WhisperBubbleModel: ObservableObject {
         previewRevealTask?.cancel()
         previewRevealTask = nil
         editableTranscript = ""
+        approvalRequest = nil
+        pendingComputerUseApproval = nil
     }
 
     private func appendTranscriptDelta(_ delta: String) {
@@ -501,11 +606,32 @@ final class WhisperBubbleModel: ObservableObject {
         }
 
         do {
-            let command = DictationCommandParser.parse(
-                cleanText,
+            let intentFormCandidates = IntentRouter.shouldCaptureFields(
+                transcript: cleanText,
                 commandsEnabled: voiceCommandsEnabled,
                 commandWord: commandWord
+            ) ? accessibilityBridge.formFieldCandidates() : []
+            let intentControlCandidates = IntentRouter.shouldCaptureControls(
+                transcript: cleanText,
+                commandsEnabled: voiceCommandsEnabled,
+                commandWord: commandWord
+            ) ? accessibilityBridge.computerUseCandidates() : []
+            let route = await IntentRouter.route(
+                IntentRouteRequest(
+                    transcript: cleanText,
+                    commandWord: commandWord,
+                    selectedText: pendingSelectedText,
+                    lastInsertText: lastInsertion?.text,
+                    focusedRole: accessibilityBridge.focusedElementRole(),
+                    visibleFields: intentFormCandidates.map(\.descriptor),
+                    visibleControls: intentControlCandidates.map(\.descriptor),
+                    appName: pendingAppContext?.name,
+                    bundleIdentifier: pendingAppContext?.bundleIdentifier
+                ),
+                commandsEnabled: voiceCommandsEnabled,
+                llmService: LLMService(settings: llmSettings, codexConfig: config)
             )
+            let command = route.command
 
             if command.action == .undoLastInsert {
                 accessibilityBridge.undoLastAction()
@@ -541,7 +667,9 @@ final class WhisperBubbleModel: ObservableObject {
             }
 
             if command.action == .fillFormFields {
-                let candidates = accessibilityBridge.formFieldCandidates()
+                let candidates = intentFormCandidates.isEmpty
+                    ? accessibilityBridge.formFieldCandidates()
+                    : intentFormCandidates
                 commandLogger.notice("Form fill calling LLM transcriptChars=\(command.text.count, privacy: .public) candidates=\(candidates.count, privacy: .public)")
                 let plan = try await LLMService(settings: llmSettings, codexConfig: config)
                     .planFormFill(
@@ -563,7 +691,9 @@ final class WhisperBubbleModel: ObservableObject {
                     .map { "\($0.label): \($0.value)" }
                     .joined(separator: "\n")
                 setTranscript(preview, animated: true)
-                await performFormFill(plan.fields, candidates: candidates)
+                guard await performFormFill(plan.fields, candidates: candidates) else {
+                    return
+                }
                 realtimeClient?.disconnect()
                 realtimeClient = nil
                 scheduleClose(after: 1.1)
@@ -571,58 +701,34 @@ final class WhisperBubbleModel: ObservableObject {
             }
 
             if command.action == .controlApp {
-                let candidates = accessibilityBridge.computerUseCandidates()
-                let controlDescriptors = candidates.map(\.descriptor)
-                commandLogger.notice("Computer use calling LLM transcriptChars=\(command.text.count, privacy: .public) controls=\(candidates.count, privacy: .public)")
-                let plan = try await LLMService(settings: llmSettings, codexConfig: config)
-                    .planComputerUse(
-                        ComputerUseRequest(
-                            rawTranscript: command.text,
-                            commandWord: commandWord,
-                            visibleControls: controlDescriptors,
-                            appName: pendingAppContext?.name,
-                            bundleIdentifier: pendingAppContext?.bundleIdentifier
-                        )
-                    )
-                let repairedSteps = ComputerUsePlanRepair.repairedSteps(
-                    for: plan.steps,
-                    rawTranscript: command.text,
-                    visibleControls: controlDescriptors
-                )
-                if repairedSteps != plan.steps {
-                    commandLogger.notice(
-                        "Computer use repaired plan originalSteps=\(plan.steps.count, privacy: .public) repairedSteps=\(repairedSteps.count, privacy: .public)"
-                    )
-                }
-                commandLogger.notice("Computer use LLM returned steps=\(repairedSteps.count, privacy: .public)")
-
-                guard !repairedSteps.isEmpty else {
-                    fail("No app action found.")
+                if performLocalComputerUseShortcut(command.text) {
+                    realtimeClient?.disconnect()
+                    realtimeClient = nil
+                    scheduleClose(after: 1.1)
                     return
                 }
 
-                let preview = repairedSteps
-                    .map(Self.computerUsePreviewLine)
-                    .joined(separator: "\n")
-                setTranscript(preview, animated: true)
-                mode = .controllingApp
-                let result = await accessibilityBridge.performComputerUsePlan(
-                    repairedSteps,
-                    candidates: candidates
+                commandLogger.notice("Computer-use agent starting transcriptChars=\(command.text.count, privacy: .public)")
+                let loop = ComputerUseAgentLoop(
+                    provider: GenericJSONComputerUseAgentProvider(settings: llmSettings, codexConfig: config),
+                    observer: accessibilityBridge,
+                    executor: accessibilityBridge
                 )
-                commandLogger.notice(
-                    "Computer use executed completed=\(result.completedSteps, privacy: .public) attempted=\(result.attemptedSteps, privacy: .public) failedAction=\(result.failedStep?.action ?? "", privacy: .public)"
+                let result = await loop.start(
+                    input: ComputerUseAgentInput(
+                        rawTranscript: command.text,
+                        commandWord: commandWord,
+                        appContext: pendingAppContext
+                    ),
+                    eventHandler: { [weak self] event in
+                        self?.applyComputerUseLoopEvent(event)
+                    }
                 )
-
-                guard result.failedStep == nil else {
-                    fail("Could not complete app action.")
-                    return
+                if handleComputerUseLoopResult(result, loop: loop) {
+                    realtimeClient?.disconnect()
+                    realtimeClient = nil
+                    scheduleClose(after: 1.1)
                 }
-
-                mode = .controlledApp
-                realtimeClient?.disconnect()
-                realtimeClient = nil
-                scheduleClose(after: 1.1)
                 return
             }
 
@@ -681,6 +787,9 @@ final class WhisperBubbleModel: ObservableObject {
                 self?.pendingSelectedText = nil
                 self?.pendingAppContext = nil
                 self?.pendingFocusedFrame = nil
+                self?.pendingFocusedTextElement = nil
+                self?.approvalRequest = nil
+                self?.pendingComputerUseApproval = nil
             }
         }
     }
@@ -784,6 +893,34 @@ final class WhisperBubbleModel: ObservableObject {
 
     func cancelEditableTranscript() {
         editableTranscript = ""
+        setTranscript("", animated: false)
+        mode = .dismissed
+        scheduleClose()
+    }
+
+    func approvePendingAction() {
+        guard let pendingComputerUseApproval else { return }
+        let loop = pendingComputerUseApproval.loop
+        let approval = pendingComputerUseApproval.approval
+        self.pendingComputerUseApproval = nil
+        approvalRequest = nil
+        mode = .controllingApp
+        Task {
+            let result = await loop.resumeAfterApproval(
+                approval,
+                eventHandler: { [weak self] event in
+                    self?.applyComputerUseLoopEvent(event)
+                }
+            )
+            if self.handleComputerUseLoopResult(result, loop: loop) {
+                self.scheduleClose(after: 1.1)
+            }
+        }
+    }
+
+    func cancelPendingApproval() {
+        pendingComputerUseApproval = nil
+        approvalRequest = nil
         setTranscript("", animated: false)
         mode = .dismissed
         scheduleClose()
@@ -1018,7 +1155,7 @@ final class WhisperBubbleModel: ObservableObject {
             accessibilityBridge.moveToPreviousField()
             mode = .previousField
         case .clearField:
-            accessibilityBridge.clearFocusedField()
+            accessibilityBridge.clearFocusedField(preferredElement: pendingFocusedTextElement)
             mode = .cleared
         case .fillFormFields:
             mode = .filledForm
@@ -1036,10 +1173,117 @@ final class WhisperBubbleModel: ObservableObject {
         }
     }
 
+    private func performLocalComputerUseShortcut(_ instruction: String) -> Bool {
+        guard let url = ComputerUseLocalShortcut.navigationURL(from: instruction) else { return false }
+        NSWorkspace.shared.open(url)
+        setTranscript("Open \(url.host(percentEncoded: false) ?? url.absoluteString)", animated: true)
+        mode = .controlledApp
+        commandLogger.notice("Computer use handled local URL navigation url=\(url.absoluteString, privacy: .public)")
+        return true
+    }
+
+    private func applyComputerUseLoopEvent(_ event: ComputerUseLoopEvent) {
+        switch event {
+        case .observing:
+            mode = .observingApp
+            setTranscript("Observing \(pendingAppContext?.name ?? "active app")", animated: false)
+        case .planning:
+            mode = .planningApp
+            setTranscript("Planning next action", animated: false)
+        case .acting(_, let actions):
+            mode = .actingApp
+            setTranscript(actions.map(\.previewLine).joined(separator: "\n"), animated: true)
+        case .awaitingApproval(_, let preview):
+            setTranscript(preview, animated: true)
+            mode = .awaitingApproval
+        }
+    }
+
+    @discardableResult
+    private func handleComputerUseLoopResult(
+        _ result: ComputerUseLoopResult,
+        loop: ComputerUseAgentLoop
+    ) -> Bool {
+        switch result.outcome {
+        case .done:
+            setTranscript(result.summary, animated: true)
+            mode = .controlledApp
+            return true
+        case .approvalRequired:
+            guard let approval = result.approval else {
+                fail("Approval was required, but no action was available.")
+                return false
+            }
+
+            pendingComputerUseApproval = PendingComputerUseApproval(
+                loop: loop,
+                approval: approval
+            )
+            approvalRequest = ApprovalRequest(
+                title: "Approve Action",
+                message: "WhisperBubble wants to continue controlling \(pendingAppContext?.name ?? "the active app").",
+                preview: approval.preview,
+                risk: approval.risk,
+                confirmTitle: "Approve",
+                cancelTitle: "Cancel"
+            )
+            mode = .awaitingApproval
+            realtimeClient?.disconnect()
+            realtimeClient = nil
+            return false
+        case .askUser:
+            blockComputerUse(result.question ?? result.summary)
+            return false
+        case .failed:
+            fail(result.failureReason ?? result.summary)
+            return false
+        case .blocked, .maxTurnsReached:
+            blockComputerUse(result.failureReason ?? result.summary)
+            return false
+        case .cancelled:
+            mode = .cancelled
+            scheduleClose()
+            return false
+        }
+    }
+
+    private func blockComputerUse(_ message: String) {
+        audioCapture.stop()
+        realtimeClient?.disconnect()
+        realtimeClient = nil
+        isPushActive = false
+        pendingComputerUseApproval = nil
+        approvalRequest = nil
+        setTranscript(message, animated: true)
+        mode = .blocked(message)
+        scheduleClose(after: 3.2)
+    }
+
+    private func executePreparedComputerUse(
+        _ prepared: PreparedComputerUseAction,
+        candidates: [AccessibleComputerUseCandidate]
+    ) async -> Bool {
+        let result = await accessibilityBridge.performComputerUsePlan(
+            prepared.steps,
+            candidates: candidates
+        )
+        commandLogger.notice(
+            "Computer use executed completed=\(result.completedSteps, privacy: .public) attempted=\(result.attemptedSteps, privacy: .public) failedAction=\(result.failedStep?.action ?? "", privacy: .public)"
+        )
+
+        guard result.failedStep == nil else {
+            fail("Could not complete app action.")
+            return false
+        }
+
+        mode = .controlledApp
+        return true
+    }
+
     private func performFormFill(
         _ fields: [FormFillAssignment],
         candidates: [AccessibleFormFieldCandidate]
-    ) async {
+    ) async -> Bool {
         let resolvedFields = resolveFormAssignments(fields, candidates: candidates)
         let mappedCount = resolvedFields.filter { $0.fieldID > 0 }.count
         commandLogger.notice(
@@ -1049,13 +1293,21 @@ final class WhisperBubbleModel: ObservableObject {
         if accessibilityBridge.applyMappedFormAssignments(resolvedFields, candidates: candidates) {
             commandLogger.notice("Form fill applied mapped AX assignments count=\(resolvedFields.count, privacy: .public)")
             mode = .filledForm
-            return
+            return true
         }
 
         if await accessibilityBridge.applyMappedFormAssignmentsWithActions(resolvedFields, candidates: candidates) {
             commandLogger.notice("Form fill applied AX action assignments count=\(resolvedFields.count, privacy: .public)")
             mode = .filledForm
-            return
+            return true
+        }
+
+        guard accessibilityBridge.hasFocusedTextTarget()
+            || accessibilityBridge.restoreFocus(to: pendingFocusedTextElement)
+        else {
+            commandLogger.notice("Form fill declined tab-order fallback because no focused text field is available")
+            fail("Focus the first field or use visible field labels.")
+            return false
         }
 
         commandLogger.notice(
@@ -1063,6 +1315,7 @@ final class WhisperBubbleModel: ObservableObject {
         )
         accessibilityBridge.fillFormFields(resolvedFields.map(\.value))
         mode = .filledForm
+        return true
     }
 
     private func resolveFormAssignments(
@@ -1218,32 +1471,6 @@ final class WhisperBubbleModel: ObservableObject {
         return String(normalized.prefix(25)) + "..."
     }
 
-    private static func computerUsePreviewLine(_ step: ComputerUseStep) -> String {
-        switch step.action {
-        case "click":
-            return "Click \(step.label.nilIfEmpty ?? "control")"
-        case "focus":
-            return "Focus \(step.label.nilIfEmpty ?? "control")"
-        case "type":
-            let label = step.label.nilIfEmpty ?? "field"
-            return "Type into \(label)"
-        case "select":
-            let label = step.label.nilIfEmpty ?? "control"
-            return step.value.isEmpty ? "Select \(label)" : "Select \(step.value) in \(label)"
-        case "press_key":
-            return "Press \(step.key.nilIfEmpty ?? "key")"
-        case "scroll":
-            return "Scroll \(step.direction.nilIfEmpty ?? "view")"
-        case "check":
-            return "Check \(step.label.nilIfEmpty ?? "control")"
-        case "uncheck":
-            return "Uncheck \(step.label.nilIfEmpty ?? "control")"
-        case "toggle":
-            return "Toggle \(step.label.nilIfEmpty ?? "control")"
-        default:
-            return step.label.nilIfEmpty ?? step.action
-        }
-    }
 }
 
 private extension DictationAction {
@@ -1254,12 +1481,6 @@ private extension DictationAction {
         case .insert, .insertAndSubmit, .fillFormFields, .controlApp, .copyOnly, .cancelToClipboard, .undoLastInsert:
             false
         }
-    }
-}
-
-private extension String {
-    var nilIfEmpty: String? {
-        isEmpty ? nil : self
     }
 }
 

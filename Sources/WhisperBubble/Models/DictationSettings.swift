@@ -108,6 +108,7 @@ enum DictationSettingsStore {
     private static let languageKey = "WhisperBubble.dictation.language"
     private static let customLanguageKey = "WhisperBubble.dictation.customLanguage"
     private static let setupDismissedKey = "WhisperBubble.setup.dismissed"
+    private static let tutorialDismissedKey = "WhisperBubble.tutorial.dismissed"
 
     static func loadMode() -> DictationMode {
         let value = UserDefaults.standard.string(forKey: modeKey) ?? DictationMode.automatic.rawValue
@@ -164,6 +165,14 @@ enum DictationSettingsStore {
 
     static func saveSetupDismissed(_ dismissed: Bool) {
         UserDefaults.standard.set(dismissed, forKey: setupDismissedKey)
+    }
+
+    static func loadTutorialDismissed() -> Bool {
+        UserDefaults.standard.bool(forKey: tutorialDismissedKey)
+    }
+
+    static func saveTutorialDismissed(_ dismissed: Bool) {
+        UserDefaults.standard.set(dismissed, forKey: tutorialDismissedKey)
     }
 }
 

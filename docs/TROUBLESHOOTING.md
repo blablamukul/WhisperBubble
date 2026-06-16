@@ -108,6 +108,7 @@ Use command logs to see the path:
 ```bash
 log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Commands"'
 log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Accessibility"'
+log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "ComputerUseAgent"'
 ```
 
 If you see `Form fill fell back to tab order`, the target app probably exposed
@@ -129,9 +130,10 @@ in tab order for that app.
 Computer-use commands such as `click submit bubble` and
 `select India from country computer bubble` use the same Accessibility grant,
 but they capture a broader control snapshot than `form bubble`. WhisperBubble
-asks the configured LLM for a short plan, then executes it locally with AX
-press/focus/value actions before falling back to center-clicks, pasteboard
-typing, key presses, and scroll events.
+enters an observe/plan/act loop, asks the configured computer-use provider for
+one JSON turn at a time, then executes actions locally with AX
+press/focus/value actions before falling back to screenshot coordinates,
+center-clicks, pasteboard typing, key presses, drags, and scroll events.
 
 Use logs to see whether planning or execution failed:
 
@@ -140,15 +142,32 @@ log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" &
 log stream --style compact --predicate 'subsystem == "com.mukul.WhisperBubble" && category == "Accessibility"'
 ```
 
-The Accessibility line `Computer AX snapshot ...` shows how many controls and
-labels were visible. The newest trace under this folder shows the exact control
-descriptors sent to the LLM:
+The Accessibility line `Computer-use observation ...` shows how many controls,
+nodes, and labels were visible. The newest trace under this folder shows each
+observation, provider decision, approval pause, and execution result:
 
 ```text
-~/Library/Application Support/com.mukul.WhisperBubble/LLMTraces
+~/Library/Application Support/com.mukul.WhisperBubble/ComputerUseTraces
 ```
 
 Dropdowns work best when the app exposes an `AXComboBox`, `AXPopUpButton`, web
 select, or menu item labels after opening. If the target app hides those details,
 try a more explicit command like `open country computer bubble`, then
 `select India computer bubble`.
+
+If a run says `Computer use timed out`, compare timestamps across the
+ComputerUseTraces and LLMTraces folders. Long provider turns, repeated
+wait/observe decisions, or observations that only show browser chrome usually
+mean the model could not see a semantic target. Current providers receive
+screenshots as native image parts when the image fits the inline budget, so the
+next thing to inspect is whether the provider decision used coordinates or kept
+waiting for AX controls that never appeared.
+
+If the menu's computer-use provider health check fails, verify the separate
+computer-use provider, model, and thinking settings. General rewrite LLM health
+can pass while the computer-use provider is misconfigured.
+
+High-risk turns such as submit, send, delete, purchase, pay, book, confirm,
+approve, upload, share, login, password, credential, OTP, MFA, or 2FA should
+pause in the approval bubble. If a workflow stalls at approval, inspect the
+`approval_required` trace entry and then approve or cancel from the bubble.

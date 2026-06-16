@@ -16,20 +16,84 @@ enum LLMProviderKind: String, CaseIterable, Identifiable {
     }
 }
 
+enum OpenAIReasoningEffort: String, CaseIterable, Identifiable {
+    case none
+    case minimal
+    case low
+    case medium
+    case high
+    case xhigh
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none:
+            "None"
+        case .minimal:
+            "Minimal"
+        case .low:
+            "Low"
+        case .medium:
+            "Medium"
+        case .high:
+            "High"
+        case .xhigh:
+            "X-High"
+        }
+    }
+}
+
+enum GeminiThinkingLevel: String, CaseIterable, Identifiable {
+    case minimal
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .minimal:
+            "Minimal"
+        case .low:
+            "Low"
+        case .medium:
+            "Medium"
+        case .high:
+            "High"
+        }
+    }
+}
+
 struct LLMSettings: Equatable {
     var provider: LLMProviderKind
     var azureModelName: String
     var geminiModelName: String
+    var computerUseProvider: LLMProviderKind
+    var azureComputerUseModelName: String
+    var geminiComputerUseModelName: String
+    var azureComputerUseReasoningEffort: OpenAIReasoningEffort
+    var geminiComputerUseThinkingLevel: GeminiThinkingLevel
     var geminiAPIKey: String
 
     static let defaultAzureModelName = "gpt-5.4-nano"
     static let defaultGeminiModelName = "gemini-3.1-flash-lite"
+    static let defaultAzureComputerUseModelName = "gpt-5.5"
+    static let defaultGeminiComputerUseModelName = "gemini-3.5-flash"
+    static let defaultAzureComputerUseReasoningEffort: OpenAIReasoningEffort = .medium
+    static let defaultGeminiComputerUseThinkingLevel: GeminiThinkingLevel = .medium
 }
 
 enum LLMSettingsStore {
     private static let providerKey = "WhisperBubble.llm.provider"
     private static let azureModelKey = "WhisperBubble.llm.azureModel"
     private static let geminiModelKey = "WhisperBubble.llm.geminiModel"
+    private static let computerUseProviderKey = "WhisperBubble.llm.computerUse.provider"
+    private static let azureComputerUseModelKey = "WhisperBubble.llm.computerUse.azureModel"
+    private static let geminiComputerUseModelKey = "WhisperBubble.llm.computerUse.geminiModel"
+    private static let azureComputerUseReasoningEffortKey = "WhisperBubble.llm.computerUse.azureReasoningEffort"
+    private static let geminiComputerUseThinkingLevelKey = "WhisperBubble.llm.computerUse.geminiThinkingLevel"
     private static let geminiAPIKeyAccount = "gemini-api-key"
 
     static func load() -> LLMSettings {
@@ -42,11 +106,31 @@ enum LLMSettingsStore {
         let geminiModel = defaults.string(forKey: geminiModelKey)
             .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             ?? LLMSettings.defaultGeminiModelName
+        let computerUseProviderValue = defaults.string(forKey: computerUseProviderKey)
+            ?? provider.rawValue
+        let computerUseProvider = LLMProviderKind(rawValue: computerUseProviderValue) ?? provider
+        let azureComputerUseModel = defaults.string(forKey: azureComputerUseModelKey)
+            .flatMap { sanitizedAzureComputerUseModel($0) }
+            ?? LLMSettings.defaultAzureComputerUseModelName
+        let geminiComputerUseModel = defaults.string(forKey: geminiComputerUseModelKey)
+            .flatMap { sanitizedGeminiComputerUseModel($0) }
+            ?? LLMSettings.defaultGeminiComputerUseModelName
+        let azureReasoningEffort = defaults.string(forKey: azureComputerUseReasoningEffortKey)
+            .flatMap(OpenAIReasoningEffort.init(rawValue:))
+            ?? LLMSettings.defaultAzureComputerUseReasoningEffort
+        let geminiThinkingLevel = defaults.string(forKey: geminiComputerUseThinkingLevelKey)
+            .flatMap(GeminiThinkingLevel.init(rawValue:))
+            ?? LLMSettings.defaultGeminiComputerUseThinkingLevel
 
         return LLMSettings(
             provider: provider,
             azureModelName: azureModel,
             geminiModelName: geminiModel,
+            computerUseProvider: computerUseProvider,
+            azureComputerUseModelName: azureComputerUseModel,
+            geminiComputerUseModelName: geminiComputerUseModel,
+            azureComputerUseReasoningEffort: azureReasoningEffort,
+            geminiComputerUseThinkingLevel: geminiThinkingLevel,
             geminiAPIKey: KeychainSecretStore.string(for: geminiAPIKeyAccount)
         )
     }
@@ -56,7 +140,39 @@ enum LLMSettingsStore {
         defaults.set(settings.provider.rawValue, forKey: providerKey)
         defaults.set(settings.azureModelName, forKey: azureModelKey)
         defaults.set(settings.geminiModelName, forKey: geminiModelKey)
+        defaults.set(settings.computerUseProvider.rawValue, forKey: computerUseProviderKey)
+        defaults.set(
+            sanitizedAzureComputerUseModel(settings.azureComputerUseModelName)
+                ?? LLMSettings.defaultAzureComputerUseModelName,
+            forKey: azureComputerUseModelKey
+        )
+        defaults.set(
+            sanitizedGeminiComputerUseModel(settings.geminiComputerUseModelName)
+                ?? LLMSettings.defaultGeminiComputerUseModelName,
+            forKey: geminiComputerUseModelKey
+        )
+        defaults.set(settings.azureComputerUseReasoningEffort.rawValue, forKey: azureComputerUseReasoningEffortKey)
+        defaults.set(settings.geminiComputerUseThinkingLevel.rawValue, forKey: geminiComputerUseThinkingLevelKey)
         KeychainSecretStore.setString(settings.geminiAPIKey, for: geminiAPIKeyAccount)
+    }
+
+    private static func sanitizedAzureComputerUseModel(_ value: String) -> String? {
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned == "gpt-5.5-2026-04-24" {
+            return LLMSettings.defaultAzureComputerUseModelName
+        }
+        return cleaned
+    }
+
+    private static func sanitizedGeminiComputerUseModel(_ value: String) -> String? {
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let lowercased = cleaned.lowercased()
+        if lowercased.hasPrefix("gemini-2.") || lowercased == "gemini-3.1-flash-lite" {
+            return LLMSettings.defaultGeminiComputerUseModelName
+        }
+        return cleaned
     }
 }
 

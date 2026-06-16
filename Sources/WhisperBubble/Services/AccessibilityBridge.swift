@@ -8,13 +8,14 @@ private let accessibilityLogger = Logger(
 )
 
 @MainActor
-final class AccessibilityBridge {
+final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecuting {
     private let formSnapshotMaxDepth = 22
     private let formSnapshotMaxVisited = 5_000
     private let formSnapshotTextLimit = 240
     private let computerUseSnapshotMaxDepth = 24
     private let computerUseSnapshotMaxVisited = 7_000
     private let computerUseSnapshotTextLimit = 300
+    private var computerUseTargetsByID: [Int: AccessibleComputerUseCandidate] = [:]
 
     var isTrusted: Bool {
         AXIsProcessTrusted()
@@ -35,7 +36,7 @@ final class AccessibilityBridge {
         guard let app = NSWorkspace.shared.frontmostApplication else { return [] }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        let root = focusedWindow(in: appElement) ?? focusedElement() ?? appElement
+        let root = focusedWindow(in: appElement) ?? appElement
         var fields: [AccessibleFormFieldCandidate] = []
         var textCandidates: [AccessibleTextCandidate] = []
         var visited = 0
@@ -157,7 +158,7 @@ final class AccessibilityBridge {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         let root = includeApplicationRoot
             ? appElement
-            : (focusedWindow(in: appElement) ?? focusedElement() ?? appElement)
+            : (focusedWindow(in: appElement) ?? appElement)
         var controls: [AccessibleComputerUseCandidate] = []
         var textCandidates: [AccessibleTextCandidate] = []
         var visited = 0
@@ -201,6 +202,107 @@ final class AccessibilityBridge {
                 element: candidate.element
             )
         }
+    }
+
+    func captureComputerUseObservation(
+        idRegistry: ComputerUseElementIDRegistry,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) -> ComputerUseObservation {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            computerUseTargetsByID = [:]
+            return ComputerUseObservation(
+                turnIndex: 0,
+                capturedAt: Date(),
+                appName: nil,
+                bundleIdentifier: nil,
+                windowTitle: nil,
+                focusedElementID: nil,
+                controls: [],
+                nodes: [],
+                visibleText: [],
+                screenshot: captureComputerUseScreenshot(),
+                diff: .empty
+            )
+        }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let root = focusedWindow(in: appElement) ?? appElement
+        var controls: [AccessibleComputerUseCandidate] = []
+        var textCandidates: [AccessibleTextCandidate] = []
+        var nodes: [ComputerUseAccessibilityNode] = []
+        var visited = 0
+        var visitedElements = Set<UInt>()
+        var maxDepthSeen = 0
+        var hitLimit = false
+
+        collectComputerUseObservationSnapshot(
+            from: root,
+            depth: 0,
+            parentID: nil,
+            path: "0",
+            isInWebArea: false,
+            isInToolbar: false,
+            idRegistry: idRegistry,
+            visited: &visited,
+            visitedElements: &visitedElements,
+            maxDepthSeen: &maxDepthSeen,
+            hitLimit: &hitLimit,
+            controls: &controls,
+            textCandidates: &textCandidates,
+            nodes: &nodes,
+            controlLimit: 160,
+            textLimit: computerUseSnapshotTextLimit
+        )
+
+        let executableControls = controls.filter(\.hasUsableFrame)
+        computerUseTargetsByID = Dictionary(uniqueKeysWithValues: executableControls.map { ($0.id, $0) })
+        let descriptors = executableControls.map(\.descriptor)
+        let focusedElementID = nodes.first(where: \.isFocused)?.id
+        let visibleText = compactVisibleText(nodes: nodes, textCandidates: textCandidates)
+
+        accessibilityLogger.notice(
+            "Computer-use observation controls=\(executableControls.count, privacy: .public) nodes=\(nodes.count, privacy: .public) labels=\(textCandidates.count, privacy: .public) visited=\(visited, privacy: .public) maxDepth=\(maxDepthSeen, privacy: .public) hitLimit=\(hitLimit, privacy: .public)"
+        )
+
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(),
+            appName: app.localizedName,
+            bundleIdentifier: app.bundleIdentifier,
+            windowTitle: stringAttribute(kAXTitleAttribute, of: root),
+            focusedElementID: focusedElementID,
+            controls: descriptors,
+            nodes: nodes,
+            visibleText: visibleText,
+            screenshot: captureComputerUseScreenshot(),
+            diff: .empty
+        )
+    }
+
+    func executeComputerUseActions(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) async -> ComputerUseActionExecutionBatch {
+        guard !actions.isEmpty else {
+            return ComputerUseActionExecutionBatch(results: [])
+        }
+
+        let candidates = Array(computerUseTargetsByID.values)
+        var results: [ComputerUseActionExecutionResult] = []
+        for action in actions {
+            let didPerform = await performComputerUseAgentAction(action, candidates: candidates)
+            results.append(
+                ComputerUseActionExecutionResult(
+                    action: action,
+                    succeeded: didPerform,
+                    message: didPerform ? "OK" : "Action failed"
+                )
+            )
+            guard didPerform else { break }
+            try? await Task.sleep(nanoseconds: 140_000_000)
+        }
+
+        return ComputerUseActionExecutionBatch(results: results)
     }
 
     func performComputerUsePlan(
@@ -277,7 +379,29 @@ final class AccessibilityBridge {
 
     func hasFocusedTextTarget() -> Bool {
         guard let element = focusedElement() else { return false }
+        return isTextTarget(element)
+    }
 
+    func focusedTextElement() -> AXUIElement? {
+        guard let element = focusedElement(),
+              isTextTarget(element)
+        else {
+            return nil
+        }
+        return element
+    }
+
+    func restoreFocus(to element: AXUIElement?) -> Bool {
+        guard let element,
+              isTextTarget(element)
+        else {
+            return false
+        }
+
+        return focus(element)
+    }
+
+    private func isTextTarget(_ element: AXUIElement) -> Bool {
         if let role = role(of: element),
            textEntryRoles.contains(role) {
             return true
@@ -292,6 +416,11 @@ final class AccessibilityBridge {
             return false
         }
         return isSettable.boolValue
+    }
+
+    func focusedElementRole() -> String? {
+        guard let element = focusedElement() else { return nil }
+        return role(of: element)
     }
 
     func selectedText() -> String? {
@@ -374,24 +503,28 @@ final class AccessibilityBridge {
         Self.postShiftTab()
     }
 
-    func clearFocusedField() {
-        guard hasFocusedTextTarget() else { return }
+    func clearFocusedField(preferredElement: AXUIElement? = nil) {
+        let target = preferredElement.flatMap { isTextTarget($0) ? $0 : nil }
+            ?? focusedTextElement()
+        guard let target else { return }
 
-        if let element = focusedElement() {
-            var isSettable = DarwinBoolean(false)
-            if AXUIElementIsAttributeSettable(
-                element,
-                kAXValueAttribute as CFString,
-                &isSettable
-            ) == .success,
-               isSettable.boolValue,
-               AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, "" as CFTypeRef) == .success {
-                return
-            }
+        var isSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(
+            target,
+            kAXValueAttribute as CFString,
+            &isSettable
+        ) == .success,
+           isSettable.boolValue,
+           AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, "" as CFTypeRef) == .success {
+            return
         }
 
+        _ = focus(target)
+
         postCommandA()
-        Self.postDelete()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+            Self.postDelete()
+        }
     }
 
     func fillFormFields(_ values: [String]) {
@@ -444,7 +577,7 @@ final class AccessibilityBridge {
             }
             return false
         case "select":
-            guard let target, !step.value.isEmpty else { return false }
+            guard let target else { return false }
             return await select(step.value, in: target)
         case "press_key":
             return postNamedKey(step.key)
@@ -466,6 +599,84 @@ final class AccessibilityBridge {
         }
     }
 
+    private func performComputerUseAgentAction(
+        _ action: ComputerUseAgentAction,
+        candidates: [AccessibleComputerUseCandidate]
+    ) async -> Bool {
+        let target = targetCandidate(for: action, candidates: candidates)
+
+        switch action.normalizedAction {
+        case "click":
+            if let target {
+                return pressOrClick(target)
+            }
+            return clickCoordinate(action)
+        case "double_click":
+            if let target,
+               target.actionNames.contains(kAXPressAction as String),
+               AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                _ = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+                return true
+            }
+            if let point = point(for: action, target: target) {
+                Self.postMouseClick(at: point, clickCount: 2)
+                return true
+            }
+            return false
+        case "focus":
+            if let target {
+                return focus(target) || clickCenter(of: target)
+            }
+            return clickCoordinate(action)
+        case "type":
+            guard !action.primaryText.isEmpty else { return false }
+            if let target {
+                return await type(action.primaryText, into: target)
+            }
+            await Self.postUnicodeText(action.primaryText)
+            return true
+        case "set_value":
+            guard let target,
+                  !action.primaryText.isEmpty
+            else {
+                return false
+            }
+            if target.isSettable, setTextValue(action.primaryText, on: target.element) {
+                return true
+            }
+            return await type(action.primaryText, into: target)
+        case "select":
+            guard let target else { return false }
+            return await select(action.primaryText, in: target)
+        case "press_key":
+            return postNamedKey(action.key)
+        case "scroll":
+            if action.dx != 0 || action.dy != 0 {
+                return postScroll(dx: action.dx, dy: action.dy)
+            }
+            return postScroll(direction: action.direction)
+        case "wait":
+            let seconds = max(0.05, min(action.seconds == 0 ? 0.4 : action.seconds, 10))
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            return true
+        case "drag":
+            let path = action.path.map { CGPoint(x: $0.x, y: $0.y) }
+            if path.count >= 2 {
+                return Self.postMouseDrag(path: path)
+            }
+            guard let point = point(for: action, target: target) else { return false }
+            return Self.postMouseDrag(path: [
+                point,
+                CGPoint(x: point.x + action.dx, y: point.y + action.dy)
+            ])
+        case "screenshot", "observe":
+            return true
+        default:
+            return false
+        }
+    }
+
     private func type(_ value: String, into target: AccessibleComputerUseCandidate) async -> Bool {
         if target.isSettable, setTextValue(value, on: target.element) {
             return true
@@ -482,6 +693,10 @@ final class AccessibilityBridge {
     }
 
     private func select(_ value: String, in target: AccessibleComputerUseCandidate) async -> Bool {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return showMenuOrPress(target) || focus(target) || clickCenter(of: target)
+        }
+
         if target.isSettable,
            (target.role == kAXComboBoxRole as String || textEntryRoles.contains(target.role)),
            setTextValue(value, on: target.element) {
@@ -560,8 +775,12 @@ final class AccessibilityBridge {
     }
 
     private func focus(_ target: AccessibleComputerUseCandidate) -> Bool {
+        focus(target.element)
+    }
+
+    private func focus(_ element: AXUIElement) -> Bool {
         if AXUIElementSetAttributeValue(
-            target.element,
+            element,
             kAXFocusedAttribute as CFString,
             kCFBooleanTrue
         ) == .success {
@@ -572,7 +791,7 @@ final class AccessibilityBridge {
         return AXUIElementSetAttributeValue(
             system,
             kAXFocusedUIElementAttribute as CFString,
-            target.element
+            element
         ) == .success
     }
 
@@ -623,6 +842,24 @@ final class AccessibilityBridge {
         default:
             return false
         }
+
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let event = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .line,
+            wheelCount: 2,
+            wheel1: vertical,
+            wheel2: horizontal,
+            wheel3: 0
+        )
+        event?.post(tap: .cghidEventTap)
+        return event != nil
+    }
+
+    private func postScroll(dx: Double, dy: Double) -> Bool {
+        let vertical = Int32(max(-40, min(40, -dy.rounded())))
+        let horizontal = Int32(max(-40, min(40, -dx.rounded())))
+        guard vertical != 0 || horizontal != 0 else { return false }
 
         let source = CGEventSource(stateID: .combinedSessionState)
         let event = CGEvent(
@@ -715,7 +952,7 @@ final class AccessibilityBridge {
         }
     }
 
-    private static func postMouseClick(at point: CGPoint) {
+    private static func postMouseClick(at point: CGPoint, clickCount: Int = 1) {
         let source = CGEventSource(stateID: .combinedSessionState)
         let move = CGEvent(
             mouseEventSource: source,
@@ -723,21 +960,66 @@ final class AccessibilityBridge {
             mouseCursorPosition: point,
             mouseButton: .left
         )
-        let down = CGEvent(
+        move?.post(tap: .cghidEventTap)
+
+        for index in 1...max(1, clickCount) {
+            let down = CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseDown,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            )
+            let up = CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseUp,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            )
+            down?.setIntegerValueField(.mouseEventClickState, value: Int64(index))
+            up?.setIntegerValueField(.mouseEventClickState, value: Int64(index))
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func postMouseDrag(path: [CGPoint]) -> Bool {
+        guard let first = path.first,
+              let last = path.last,
+              path.count >= 2
+        else {
+            return false
+        }
+
+        let source = CGEventSource(stateID: .combinedSessionState)
+        CGEvent(
+            mouseEventSource: source,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: first,
+            mouseButton: .left
+        )?.post(tap: .cghidEventTap)
+        CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseDown,
-            mouseCursorPosition: point,
+            mouseCursorPosition: first,
             mouseButton: .left
-        )
-        let up = CGEvent(
+        )?.post(tap: .cghidEventTap)
+
+        for point in path.dropFirst().dropLast() {
+            CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseDragged,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            )?.post(tap: .cghidEventTap)
+        }
+
+        CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseUp,
-            mouseCursorPosition: point,
+            mouseCursorPosition: last,
             mouseButton: .left
-        )
-        move?.post(tap: .cghidEventTap)
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        )?.post(tap: .cghidEventTap)
+        return true
     }
 
     private var textEntryRoles: Set<String> {
@@ -1008,6 +1290,143 @@ final class AccessibilityBridge {
         }
     }
 
+    private func collectComputerUseObservationSnapshot(
+        from element: AXUIElement,
+        depth: Int,
+        parentID: Int?,
+        path: String,
+        isInWebArea: Bool,
+        isInToolbar: Bool,
+        idRegistry: ComputerUseElementIDRegistry,
+        visited: inout Int,
+        visitedElements: inout Set<UInt>,
+        maxDepthSeen: inout Int,
+        hitLimit: inout Bool,
+        controls: inout [AccessibleComputerUseCandidate],
+        textCandidates: inout [AccessibleTextCandidate],
+        nodes: inout [ComputerUseAccessibilityNode],
+        controlLimit: Int,
+        textLimit: Int
+    ) {
+        guard depth <= computerUseSnapshotMaxDepth else {
+            hitLimit = true
+            return
+        }
+        guard visited < computerUseSnapshotMaxVisited else {
+            hitLimit = true
+            return
+        }
+
+        let elementHash = CFHash(element)
+        guard !visitedElements.contains(elementHash) else { return }
+        visitedElements.insert(elementHash)
+        visited += 1
+        maxDepthSeen = max(maxDepthSeen, depth)
+
+        let elementRole = role(of: element) ?? "AXUnknown"
+        let currentIsInWebArea = isInWebArea || elementRole == "AXWebArea"
+        let currentIsInToolbar = isInToolbar || elementRole == kAXToolbarRole as String
+        let title = stringAttribute(kAXTitleAttribute, of: element)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let placeholder = stringAttribute(kAXPlaceholderValueAttribute, of: element)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let valuePreview = stringAttribute(kAXValueAttribute, of: element)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty?
+            .limited(to: 180)
+        let frame = frame(of: element)
+        let frameDescription = frame.map {
+            "x:\(Int($0.minX)) y:\(Int($0.minY)) w:\(Int($0.width)) h:\(Int($0.height))"
+        }
+        let label = label(for: element).nilIfEmpty
+            ?? valuePreview
+            ?? elementRole
+        var isSettable = DarwinBoolean(false)
+        _ = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
+        let actions = actionNames(of: element)
+        let nodeID = idRegistry.stableID(
+            for: computerUseStableFingerprint(
+                role: elementRole,
+                label: label,
+                title: title,
+                placeholder: placeholder,
+                frameDescription: frameDescription,
+                path: path
+            )
+        )
+        let isFocused = boolAttribute(kAXFocusedAttribute, of: element) ?? false
+        let isSelected = boolAttribute(kAXSelectedAttribute, of: element) ?? false
+        let isHidden = boolAttribute(kAXHiddenAttribute, of: element) ?? false
+
+        nodes.append(
+            ComputerUseAccessibilityNode(
+                id: nodeID,
+                parentID: parentID,
+                depth: depth,
+                role: elementRole,
+                label: label,
+                title: title,
+                placeholder: placeholder,
+                valuePreview: valuePreview,
+                frameDescription: frameDescription,
+                isFocused: isFocused,
+                isSelected: isSelected,
+                isHidden: isHidden,
+                isSettable: isSettable.boolValue,
+                actions: actions
+            )
+        )
+
+        if controls.count < controlLimit, isComputerUseControl(element) {
+            controls.append(
+                AccessibleComputerUseCandidate(
+                    id: nodeID,
+                    label: label,
+                    role: elementRole,
+                    valuePreview: valuePreview,
+                    frame: frame,
+                    eventFrame: eventFrame(of: element),
+                    associatedLabels: [],
+                    isSettable: isSettable.boolValue,
+                    actionNames: actions,
+                    isInWebArea: currentIsInWebArea,
+                    isInToolbar: currentIsInToolbar,
+                    element: element
+                )
+            )
+        } else if textCandidates.count < textLimit,
+                  let text = standaloneLabelText(for: element) {
+            textCandidates.append(
+                AccessibleTextCandidate(
+                    text: text,
+                    frame: frame
+                )
+            )
+        }
+
+        let children = childElements(of: element)
+        for (index, child) in children.enumerated() {
+            collectComputerUseObservationSnapshot(
+                from: child,
+                depth: depth + 1,
+                parentID: nodeID,
+                path: "\(path).\(index)",
+                isInWebArea: currentIsInWebArea,
+                isInToolbar: currentIsInToolbar,
+                idRegistry: idRegistry,
+                visited: &visited,
+                visitedElements: &visitedElements,
+                maxDepthSeen: &maxDepthSeen,
+                hitLimit: &hitLimit,
+                controls: &controls,
+                textCandidates: &textCandidates,
+                nodes: &nodes,
+                controlLimit: controlLimit,
+                textLimit: textLimit
+            )
+        }
+    }
+
     private func scopedFormFields(_ fields: [AccessibleFormFieldCandidate]) -> [AccessibleFormFieldCandidate] {
         let visibleFields = fields.filter { $0.hasUsableFrame }
         let pageFields = visibleFields.filter(\.isInWebArea)
@@ -1271,6 +1690,60 @@ final class AccessibilityBridge {
         return nil
     }
 
+    private func targetCandidate(
+        for action: ComputerUseAgentAction,
+        candidates: [AccessibleComputerUseCandidate]
+    ) -> AccessibleComputerUseCandidate? {
+        if action.elementID > 0,
+           let candidate = candidates.first(where: { $0.id == action.elementID }) {
+            return candidate
+        }
+
+        if let byLabel = bestComputerUseCandidate(
+            for: action.label,
+            candidates: candidates,
+            excluding: []
+        ) {
+            return byLabel
+        }
+
+        if action.normalizedAction == "select",
+           let byValue = bestComputerUseCandidate(
+            for: action.primaryText,
+            candidates: candidates,
+            excluding: []
+           ) {
+            return byValue
+        }
+
+        return nil
+    }
+
+    private func point(
+        for action: ComputerUseAgentAction,
+        target: AccessibleComputerUseCandidate?
+    ) -> CGPoint? {
+        if action.hasCoordinates {
+            return CGPoint(x: action.x, y: action.y)
+        }
+
+        guard let eventFrame = target?.eventFrame,
+              eventFrame.width > 0,
+              eventFrame.height > 0
+        else {
+            return nil
+        }
+        return CGPoint(x: eventFrame.midX, y: eventFrame.midY)
+    }
+
+    private func clickCoordinate(_ action: ComputerUseAgentAction) -> Bool {
+        guard let point = point(for: action, target: nil) else {
+            return false
+        }
+        Self.postMouseClick(at: point)
+        return true
+    }
+
     private func bestComputerUseCandidate(
         for targetText: String,
         candidates: [AccessibleComputerUseCandidate],
@@ -1485,6 +1958,108 @@ final class AccessibilityBridge {
         }
         return value as? String
     }
+
+    private func boolAttribute(_ attribute: String, of element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            attribute as CFString,
+            &value
+        ) == .success,
+              let value
+        else {
+            return nil
+        }
+
+        if let bool = value as? Bool {
+            return bool
+        }
+        if let number = value as? NSNumber {
+            return number.boolValue
+        }
+        return nil
+    }
+
+    private func computerUseStableFingerprint(
+        role: String,
+        label: String,
+        title: String,
+        placeholder: String,
+        frameDescription: String?,
+        path: String
+    ) -> String {
+        [
+            role,
+            normalizedControlPhrase(label),
+            normalizedControlPhrase(title),
+            normalizedControlPhrase(placeholder),
+            frameDescription ?? "",
+            path
+        ]
+        .joined(separator: "|")
+    }
+
+    private func compactVisibleText(
+        nodes: [ComputerUseAccessibilityNode],
+        textCandidates: [AccessibleTextCandidate]
+    ) -> [String] {
+        var seen = Set<String>()
+        var values: [String] = []
+
+        func append(_ text: String?) {
+            guard let text = text?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfEmpty?
+                .limited(to: 160)
+            else {
+                return
+            }
+            let normalized = text.lowercased()
+            guard !seen.contains(normalized) else { return }
+            seen.insert(normalized)
+            values.append(text)
+        }
+
+        for node in nodes.prefix(240) where !node.isHidden {
+            append(node.label)
+            append(node.title)
+            append(node.placeholder)
+            append(node.valuePreview)
+        }
+        for candidate in textCandidates.prefix(120) {
+            append(candidate.text)
+        }
+        return values
+    }
+
+    private func captureComputerUseScreenshot() -> ComputerUseScreenshot? {
+        guard let image = CGDisplayCreateImage(CGMainDisplayID()) else {
+            return nil
+        }
+
+        let representation = NSBitmapImageRep(cgImage: image)
+        let data = representation.representation(
+            using: .jpeg,
+            properties: [.compressionFactor: 0.58]
+        ) ?? representation.representation(using: .png, properties: [:])
+
+        guard let data else { return nil }
+        let fileExtension = data.starts(with: [0xFF, 0xD8]) ? "jpg" : "png"
+        let mimeType = fileExtension == "jpg" ? "image/jpeg" : "image/png"
+        let url = ComputerUseTraceStore.writeScreenshot(
+            data: data,
+            fileExtension: fileExtension
+        )
+        let base64Data = data.count <= 1_200_000 ? data.base64EncodedString() : nil
+
+        return ComputerUseScreenshot(
+            path: url?.path,
+            mimeType: mimeType,
+            base64Data: base64Data,
+            width: image.width,
+            height: image.height
+        )
+    }
 }
 
 struct AppContext: Equatable {
@@ -1599,6 +2174,11 @@ private struct PasteboardSnapshot {
 private extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+
+    func limited(to limit: Int) -> String {
+        guard count > limit else { return self }
+        return String(prefix(limit))
     }
 
     func matchesValue(_ expected: String) -> Bool {

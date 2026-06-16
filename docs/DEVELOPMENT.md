@@ -36,6 +36,22 @@ Build the drag-to-Applications installer DMG:
 ./script/package_dmg.sh
 ```
 
+Run the non-visual SwiftPM test suite with a fresh scratch path:
+
+```bash
+scratch="/tmp/whisperbubble-test-build-$(date +%s)"
+swift test --scratch-path "$scratch"
+```
+
+For computer-use agent-loop work, the most useful focused filters are:
+
+```bash
+swift test --scratch-path "$scratch" --filter ComputerUseAgentLoopTests
+swift test --scratch-path "$scratch" --filter ComputerUsePlanRepairTests
+swift test --scratch-path "$scratch" --filter IntentRouterTests
+swift test --scratch-path "$scratch" --filter LLMSettingsTests
+```
+
 ## Development Flow
 
 1. Edit source in `Sources/WhisperBubble`.
@@ -45,6 +61,10 @@ Build the drag-to-Applications installer DMG:
 
 The source stays in `~/PythonProjects/WhisperBubble`; `/Applications` receives
 only the built app bundle.
+
+Do not run visual/browser/manual screenshot QA for routine changes unless the
+user explicitly asks for it. Screenshot capture inside the computer-use agent
+loop is runtime context and tracing, not a visual test requirement.
 
 ## Permissions During Iteration
 

@@ -36,8 +36,19 @@ WhisperBubble is intentionally small and native.
 - `Models/AppDictationProfile.swift` maps common frontmost apps to lightweight
   rewrite style hints.
 - `Services/LLMService.swift` runs optional rewrite passes through Azure OpenAI
-  or Gemini. It also owns structured JSON planners for last-insert correction
-  form fill, and computer-use actions.
+  or Gemini. It also owns structured JSON planners for intent routing,
+  last-insert correction, form fill, and computer-use agent turns.
+- `Models/IntentRouter.swift` runs the active hybrid router. It keeps
+  deterministic command parsing as the first gate, calls a lite LLM only for
+  context-supported ambiguous cases, and applies code-owned risk policy before
+  actions are executed.
+- `Services/ComputerUseAgentLoop.swift` is the provider-neutral computer-use
+  loop. It owns observe/plan/act turn limits, action normalization, approval
+  pauses, provider JSON decoding, trace writes, and the adapter seam for future
+  OpenAI-native computer-use or other provider backends. The loop observes
+  through `AccessibilityBridge`, asks the configured provider for one turn, and
+  executes local AX actions before observing again. Observation and execution
+  stay app-owned even when the model provider changes.
 
 ## Realtime API
 
@@ -79,8 +90,8 @@ Raw dictation does not call a second model. Automatic mode stays raw unless the
 spoken text or selected-text context implies a rewrite. Rewrite modes call the
 selected LLM provider after transcription completes:
 
-- Azure: `POST {base_url}/chat/completions` with the configured deployment name,
-  defaulting to `gpt-5.4-nano`.
+- Azure/OpenAI: `POST {base_url}/chat/completions` with the configured
+  deployment name, defaulting to `gpt-5.4-nano` for general rewrite/routing.
 - Gemini: `POST /v1beta/models/{model}:generateContent`, defaulting to
   `gemini-3.1-flash-lite`. The Gemini API key can be entered in the menu bar
   settings and is stored in the macOS Keychain; environment variables are used
@@ -96,11 +107,27 @@ Both providers are asked for JSON output matching:
 
 Last-insert correction and `form bubble` use separate JSON contracts:
 
+- intent routing returns `intent`, `content_text`, `instruction`,
+  `after_insert`, `local_action`, `risk`, `requires_confirmation`,
+  `confidence`, and `reason`;
 - correction returns `should_revise` and replacement `text`;
 - form fill returns an ordered `fields` array with `field_id`, `label`, and
   `value`.
-- computer use returns a `steps` array with `action`, `control_id`, `label`,
-  `value`, `key`, and `direction`.
+- computer-use agent turns return `status` (`actions`, `ask_user`, `done`, or
+  `failed`) plus a provider-neutral `actions` array. Actions support semantic
+  `element_id` targets, optional coordinates, keys, scrolling, waits, drags,
+  screenshot/observe requests, and text/value fields.
+
+Computer use has its own provider, model, and thinking settings. The default
+OpenAI/Azure computer-use model is `gpt-5.5` and the agent loop uses the
+Responses-style request shape with `reasoning.effort`, `input_text`, and
+`input_image` parts. Gemini defaults to `gemini-3.5-flash` and sends
+`generationConfig.thinkingConfig.thinkingLevel` with screenshot bytes in an
+`inlineData` part. The provider text prompt includes screenshot metadata but
+does not inline screenshot base64. Saved Gemini computer-use model values from
+the 2.x series are ignored and replaced with the current default. The rest of
+the LLM features continue to use the general rewrite/router provider and model
+settings.
 
 Correction requires the command word or a fallback `... bubble` command.
 Revision instructions are sanitized before the LLM call to remove duplicated
@@ -119,13 +146,33 @@ non-settable form controls use the same local action executor as computer-use
 commands before the older tab-order fallback.
 
 Computer-use commands end with `computer bubble`, `control bubble`, or
-`action bubble`; simple action verbs ending in the command word, such as
-`click submit bubble`, are also routed to app control. The action snapshot
-includes fields plus controls such as buttons, pop-ups, checkboxes, radio
-buttons, links, menu items, rows, cells, and sliders. The planner emits a short
-sequence of semantic actions. Execution prefers AX actions and values first,
-then falls back to center-clicks, pasteboard typing, Return/key events, and
-scroll events when the target app does not expose a richer Accessibility API.
+`action bubble`, `act bubble`, or `agent bubble`; simple action verbs ending
+in the command word, such as `click submit bubble`, are also routed to app
+control. Simple URL navigation requests are handled by a local shortcut before
+the agent loop so they do not fail after opening a browser tab.
+
+The loop is:
+
+1. capture observation: full Accessibility tree, filtered executable controls,
+   focused/window/app context, visible text, diff metadata, previous action
+   result, and screenshot;
+2. send one provider turn through the generic JSON adapter;
+3. execute returned actions locally;
+4. observe again until `done`, `ask_user`, `failed`, approval, cancellation,
+   max turns, max actions, or timeout.
+
+The provider emits only the next turn. Execution prefers AX actions and values
+first, then falls back to coordinates, pasteboard typing, Return/key events,
+drags, and scroll events when the target app does not expose a richer
+Accessibility API. When AX exposes only browser chrome, the attached screenshot
+lets the provider choose coordinate actions against visible page UI, still
+under the same local executor and risk checks.
+
+High-risk computer-use actions such as submit, send, delete, purchase, pay, or
+book show an interactive approval state in the same native floating bubble
+before execution. The floating bubble remains clear Liquid Glass on macOS 26
+via the `NSGlassEffectView` host; approval and review modes only make the same
+panel interactive.
 
 LLM traces are written to:
 
@@ -136,7 +183,32 @@ LLM traces are written to:
 Each trace includes the exact API request payload, the Markdown-rendered user
 message, and either the raw provider response body or the thrown request error.
 
+Computer-use loop traces are written to:
+
+```text
+~/Library/Application Support/com.mukul.WhisperBubble/ComputerUseTraces
+```
+
+Those traces record per-turn observations, provider decisions, approval pauses,
+execution results, and screenshot file paths. Screenshots are stored separately
+under the trace directory. Provider request traces may include image data URLs
+or inline image parts; observation traces omit screenshot base64.
+
+Known computer-use limitations:
+
+- web apps can expose only browser chrome through Accessibility, so the loop may
+  need screenshot-coordinate actions rather than semantic element ids;
+- screenshots are only attached to providers when they fit the inline image
+  budget;
+- irreversible actions still require user approval, so booking/payment flows
+  should pause before final confirmation;
+- the OpenAI-native computer-use tool backend is not implemented yet, but the
+  provider protocol keeps that adapter boundary open.
+
 See [Dictation Workflows](DICTATION_WORKFLOWS.md) for command routing details.
+See [Computer-Use Agent Loop](COMPUTER_USE_AGENT.md) for the provider-neutral
+loop contract, action schema, safety policy, traces, and non-visual test
+guidance.
 
 ## UI Principles
 

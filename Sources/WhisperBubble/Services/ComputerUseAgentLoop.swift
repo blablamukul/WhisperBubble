@@ -1,0 +1,1207 @@
+import CoreGraphics
+import Foundation
+import OSLog
+
+private let computerUseAgentLogger = Logger(
+    subsystem: "com.mukul.WhisperBubble",
+    category: "ComputerUseAgent"
+)
+
+@MainActor
+protocol ComputerUseObserving: AnyObject {
+    func captureComputerUseObservation(
+        idRegistry: ComputerUseElementIDRegistry,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) -> ComputerUseObservation
+}
+
+@MainActor
+protocol ComputerUseActionExecuting: AnyObject {
+    func executeComputerUseActions(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) async -> ComputerUseActionExecutionBatch
+}
+
+@MainActor
+protocol ComputerUseAgentProvider {
+    func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision
+}
+
+struct GenericJSONComputerUseAgentProvider: ComputerUseAgentProvider {
+    let settings: LLMSettings
+    let codexConfig: CodexProxyConfig
+
+    func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision {
+        try await LLMService(settings: settings, codexConfig: codexConfig)
+            .nextComputerUseAgentDecision(request)
+    }
+}
+
+struct ComputerUseAgentInput: Equatable {
+    let rawTranscript: String
+    let commandWord: String
+    let appContext: AppContext?
+}
+
+struct ComputerUseLoopConfiguration: Equatable {
+    var maxTurns: Int = 8
+    var maxActionCount: Int = 30
+    var timeoutSeconds: TimeInterval = 90
+
+    static let `default` = ComputerUseLoopConfiguration()
+}
+
+enum ComputerUseLoopEvent: Equatable {
+    case observing(turn: Int)
+    case planning(turn: Int)
+    case acting(turn: Int, actions: [ComputerUseAgentAction])
+    case awaitingApproval(turn: Int, preview: String)
+}
+
+enum ComputerUseLoopOutcome: Equatable {
+    case done
+    case approvalRequired
+    case askUser
+    case failed
+    case blocked
+    case maxTurnsReached
+    case cancelled
+}
+
+struct ComputerUseLoopResult {
+    let outcome: ComputerUseLoopOutcome
+    let summary: String
+    let question: String?
+    let failureReason: String?
+    let approval: PendingComputerUseAgentApproval?
+
+    static func done(_ summary: String) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .done,
+            summary: summary.nilIfBlank ?? "Action complete",
+            question: nil,
+            failureReason: nil,
+            approval: nil
+        )
+    }
+
+    static func approvalRequired(_ approval: PendingComputerUseAgentApproval) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .approvalRequired,
+            summary: approval.preview,
+            question: nil,
+            failureReason: nil,
+            approval: approval
+        )
+    }
+
+    static func askUser(_ question: String) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .askUser,
+            summary: question.nilIfBlank ?? "More information is needed.",
+            question: question.nilIfBlank ?? "More information is needed.",
+            failureReason: nil,
+            approval: nil
+        )
+    }
+
+    static func failed(_ reason: String) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: .failed,
+            summary: reason.nilIfBlank ?? "Could not complete app action.",
+            question: nil,
+            failureReason: reason.nilIfBlank ?? "Could not complete app action.",
+            approval: nil
+        )
+    }
+
+    static func blocked(_ reason: String, outcome: ComputerUseLoopOutcome = .blocked) -> ComputerUseLoopResult {
+        ComputerUseLoopResult(
+            outcome: outcome,
+            summary: reason.nilIfBlank ?? "Computer use was blocked.",
+            question: nil,
+            failureReason: reason.nilIfBlank ?? "Computer use was blocked.",
+            approval: nil
+        )
+    }
+}
+
+final class ComputerUseElementIDRegistry {
+    private var nextID = 1
+    private var idsByFingerprint: [String: Int] = [:]
+
+    func stableID(for fingerprint: String) -> Int {
+        let cleaned = fingerprint.nilIfBlank ?? "element-\(nextID)"
+        if let existing = idsByFingerprint[cleaned] {
+            return existing
+        }
+
+        let id = nextID
+        nextID += 1
+        idsByFingerprint[cleaned] = id
+        return id
+    }
+}
+
+struct ComputerUsePoint: Equatable, Codable {
+    var x: Double
+    var y: Double
+}
+
+struct ComputerUseAgentAction: Equatable, Codable {
+    var action: String
+    var elementID: Int
+    var label: String
+    var text: String
+    var value: String
+    var key: String
+    var direction: String
+    var x: Double
+    var y: Double
+    var dx: Double
+    var dy: Double
+    var seconds: Double
+    var path: [ComputerUsePoint]
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case elementID = "element_id"
+        case label
+        case text
+        case value
+        case key
+        case direction
+        case x
+        case y
+        case dx
+        case dy
+        case seconds
+        case path
+    }
+
+    init(
+        action: String,
+        elementID: Int = 0,
+        label: String = "",
+        text: String = "",
+        value: String = "",
+        key: String = "",
+        direction: String = "",
+        x: Double = 0,
+        y: Double = 0,
+        dx: Double = 0,
+        dy: Double = 0,
+        seconds: Double = 0,
+        path: [ComputerUsePoint] = []
+    ) {
+        self.action = action
+        self.elementID = elementID
+        self.label = label
+        self.text = text
+        self.value = value
+        self.key = key
+        self.direction = direction
+        self.x = x
+        self.y = y
+        self.dx = dx
+        self.dy = dy
+        self.seconds = seconds
+        self.path = path
+    }
+
+    var normalizedAction: String {
+        Self.normalizedActionName(action)
+    }
+
+    var primaryText: String {
+        text.nilIfBlank ?? value
+    }
+
+    var hasCoordinates: Bool {
+        x != 0 || y != 0
+    }
+
+    var previewLine: String {
+        switch normalizedAction {
+        case "click":
+            return "Click \(targetPreview)"
+        case "double_click":
+            return "Double-click \(targetPreview)"
+        case "focus":
+            return "Focus \(targetPreview)"
+        case "type":
+            return "Type into \(targetPreview)"
+        case "set_value":
+            return "Set \(targetPreview)"
+        case "select":
+            let selected = primaryText.nilIfBlank
+            return selected.map { "Select \($0) in \(targetPreview)" } ?? "Select \(targetPreview)"
+        case "press_key":
+            return "Press \(key.nilIfBlank ?? "key")"
+        case "scroll":
+            return "Scroll \(direction.nilIfBlank ?? deltaPreview ?? "view")"
+        case "wait":
+            return "Wait"
+        case "drag":
+            return "Drag"
+        case "screenshot", "observe":
+            return "Observe"
+        default:
+            return targetPreview
+        }
+    }
+
+    func normalized() -> ComputerUseAgentAction? {
+        let normalizedName = normalizedAction
+        guard Self.allowedActions.contains(normalizedName) else { return nil }
+
+        var copy = self
+        copy.action = normalizedName
+        copy.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.key = Self.normalizedKeyName(key)
+        copy.direction = Self.normalizedDirectionName(direction)
+        copy.seconds = max(0, min(seconds, 10))
+        return copy
+    }
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "action": action,
+            "element_id": elementID,
+            "label": label,
+            "text": text,
+            "value": value,
+            "key": key,
+            "direction": direction,
+            "x": x,
+            "y": y,
+            "dx": dx,
+            "dy": dy,
+            "seconds": seconds,
+            "path": path.map { ["x": $0.x, "y": $0.y] }
+        ]
+    }
+
+    static func fromJSON(_ object: [String: Any]) -> ComputerUseAgentAction? {
+        let actionName = (object["action"] as? String)
+            ?? (object["type"] as? String)
+            ?? ""
+        let pathObjects = object["path"] as? [[String: Any]] ?? []
+        let points = pathObjects.map {
+            ComputerUsePoint(
+                x: Self.doubleValue($0["x"]),
+                y: Self.doubleValue($0["y"])
+            )
+        }
+
+        let action = ComputerUseAgentAction(
+            action: actionName,
+            elementID: Self.intValue(object["element_id"] ?? object["control_id"]),
+            label: (object["label"] as? String) ?? "",
+            text: (object["text"] as? String) ?? "",
+            value: (object["value"] as? String) ?? "",
+            key: (object["key"] as? String) ?? "",
+            direction: (object["direction"] as? String) ?? "",
+            x: Self.doubleValue(object["x"]),
+            y: Self.doubleValue(object["y"]),
+            dx: Self.doubleValue(object["dx"]),
+            dy: Self.doubleValue(object["dy"]),
+            seconds: Self.doubleValue(object["seconds"]),
+            path: points
+        )
+        return action.normalized()
+    }
+
+    static let allowedActions: Set<String> = [
+        "click",
+        "double_click",
+        "focus",
+        "type",
+        "set_value",
+        "select",
+        "press_key",
+        "scroll",
+        "wait",
+        "drag",
+        "screenshot",
+        "observe"
+    ]
+
+    static func normalizedActionName(_ value: String) -> String {
+        let cleaned = value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+
+        switch cleaned {
+        case "doubleclick", "double_click", "double_tap":
+            return "double_click"
+        case "setvalue", "set_value", "set_text", "fill":
+            return "set_value"
+        case "keypress", "key_press", "press", "presskey", "press_key":
+            return "press_key"
+        case "screenshot", "screen_shot":
+            return "screenshot"
+        default:
+            return cleaned
+        }
+    }
+
+    static func normalizedKeyName(_ value: String) -> String {
+        let cleaned = value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+
+        switch cleaned {
+        case "enter":
+            return "return"
+        case "esc":
+            return "escape"
+        case "backspace":
+            return "delete"
+        case "arrow_up":
+            return "up"
+        case "arrow_down":
+            return "down"
+        case "arrow_left":
+            return "left"
+        case "arrow_right":
+            return "right"
+        default:
+            return cleaned
+        }
+    }
+
+    static func normalizedDirectionName(_ value: String) -> String {
+        let cleaned = value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch cleaned {
+        case "north":
+            return "up"
+        case "south":
+            return "down"
+        case "west":
+            return "left"
+        case "east":
+            return "right"
+        default:
+            return cleaned
+        }
+    }
+
+    private var targetPreview: String {
+        if let label = label.nilIfBlank {
+            return label
+        }
+        if elementID > 0 {
+            return "element \(elementID)"
+        }
+        if hasCoordinates {
+            return "point \(Int(x)), \(Int(y))"
+        }
+        return "target"
+    }
+
+    private var deltaPreview: String? {
+        guard dx != 0 || dy != 0 else { return nil }
+        return "\(Int(dx)), \(Int(dy))"
+    }
+
+    private static func intValue(_ value: Any?) -> Int {
+        if let int = value as? Int {
+            return int
+        }
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let string = value as? String {
+            return Int(string) ?? 0
+        }
+        return 0
+    }
+
+    private static func doubleValue(_ value: Any?) -> Double {
+        if let double = value as? Double {
+            return double
+        }
+        if let int = value as? Int {
+            return Double(int)
+        }
+        if let number = value as? NSNumber {
+            return number.doubleValue
+        }
+        if let string = value as? String {
+            return Double(string) ?? 0
+        }
+        return 0
+    }
+}
+
+enum ComputerUseAgentDecisionKind: String, Codable, Equatable, CaseIterable {
+    case actions
+    case askUser = "ask_user"
+    case done
+    case failed
+}
+
+struct ComputerUseAgentDecision: Equatable {
+    let kind: ComputerUseAgentDecisionKind
+    let actions: [ComputerUseAgentAction]
+    let summary: String
+    let question: String
+    let reason: String
+
+    static func decodeJSON(_ text: String) throws -> ComputerUseAgentDecision {
+        let data = Data(text.utf8)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ComputerUseAgentDecisionDecodingError.invalidJSON
+        }
+
+        let rawStatus = (object["status"] as? String)
+            ?? (object["state"] as? String)
+            ?? (object["type"] as? String)
+            ?? (object["decision"] as? String)
+            ?? (object["action"] as? String)
+            ?? ""
+        let actions = ((object["actions"] as? [[String: Any]])
+            ?? (object["steps"] as? [[String: Any]])
+            ?? [])
+            .compactMap(ComputerUseAgentAction.fromJSON)
+
+        let kind: ComputerUseAgentDecisionKind
+        switch rawStatus
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        {
+        case "actions", "act", "continue":
+            kind = .actions
+        case "ask_user", "ask", "question":
+            kind = .askUser
+        case "done", "complete", "completed", "success":
+            kind = .done
+        case "failed", "fail", "failure", "blocked":
+            kind = .failed
+        default:
+            if !actions.isEmpty {
+                kind = .actions
+            } else {
+                throw ComputerUseAgentDecisionDecodingError.missingStatus
+            }
+        }
+
+        return ComputerUseAgentDecision(
+            kind: kind,
+            actions: actions,
+            summary: ((object["summary"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            question: ((object["question"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            reason: ((object["reason"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+}
+
+enum ComputerUseAgentDecisionDecodingError: LocalizedError {
+    case invalidJSON
+    case missingStatus
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidJSON:
+            "The provider did not return valid computer-use JSON."
+        case .missingStatus:
+            "The provider did not return a computer-use status."
+        }
+    }
+}
+
+struct ComputerUseScreenshot: Equatable {
+    let path: String?
+    let mimeType: String
+    let base64Data: String?
+    let width: Int
+    let height: Int
+
+    func dictionaryValue(includeData: Bool) -> [String: Any] {
+        var result: [String: Any] = [
+            "path": path ?? "",
+            "mime_type": mimeType,
+            "width": width,
+            "height": height
+        ]
+        if includeData, let base64Data {
+            result["base64_data"] = base64Data
+        }
+        return result
+    }
+}
+
+struct ComputerUseAccessibilityNode: Equatable {
+    let id: Int
+    let parentID: Int?
+    let depth: Int
+    let role: String
+    let label: String
+    let title: String
+    let placeholder: String
+    let valuePreview: String?
+    let frameDescription: String?
+    let isFocused: Bool
+    let isSelected: Bool
+    let isHidden: Bool
+    let isSettable: Bool
+    let actions: [String]
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "id": id,
+            "parent_id": parentID ?? 0,
+            "depth": depth,
+            "role": role,
+            "label": label,
+            "title": title,
+            "placeholder": placeholder,
+            "value_preview": valuePreview ?? "",
+            "frame": frameDescription ?? "",
+            "is_focused": isFocused,
+            "is_selected": isSelected,
+            "is_hidden": isHidden,
+            "is_settable": isSettable,
+            "actions": actions
+        ]
+    }
+}
+
+struct ComputerUseObservationDiff: Equatable {
+    let focusChanged: Bool
+    let appChanged: Bool
+    let titleChanged: Bool
+    let changedValueElementIDs: [Int]
+    let modalAppeared: Bool
+    let previousActionSummary: String
+
+    static let empty = ComputerUseObservationDiff(
+        focusChanged: false,
+        appChanged: false,
+        titleChanged: false,
+        changedValueElementIDs: [],
+        modalAppeared: false,
+        previousActionSummary: ""
+    )
+
+    static func between(
+        _ previous: ComputerUseObservation?,
+        _ current: ComputerUseObservation,
+        previousActionResult: ComputerUseActionExecutionBatch?
+    ) -> ComputerUseObservationDiff {
+        guard let previous else {
+            return ComputerUseObservationDiff(
+                focusChanged: false,
+                appChanged: false,
+                titleChanged: false,
+                changedValueElementIDs: [],
+                modalAppeared: current.nodes.contains { $0.role.lowercased().contains("dialog") },
+                previousActionSummary: previousActionResult?.summary ?? ""
+            )
+        }
+
+        let previousFocused = previous.focusedElementID
+        let currentFocused = current.focusedElementID
+        let previousValues = Dictionary(uniqueKeysWithValues: previous.nodes.map { ($0.id, $0.valuePreview ?? "") })
+        let changedValues = current.nodes.compactMap { node -> Int? in
+            guard let oldValue = previousValues[node.id],
+                  oldValue != (node.valuePreview ?? "")
+            else {
+                return nil
+            }
+            return node.id
+        }
+
+        let previousHadModal = previous.nodes.contains { $0.role.lowercased().contains("dialog") || $0.role.lowercased().contains("sheet") }
+        let currentHasModal = current.nodes.contains { $0.role.lowercased().contains("dialog") || $0.role.lowercased().contains("sheet") }
+
+        return ComputerUseObservationDiff(
+            focusChanged: previousFocused != currentFocused,
+            appChanged: previous.bundleIdentifier != current.bundleIdentifier,
+            titleChanged: previous.windowTitle != current.windowTitle,
+            changedValueElementIDs: changedValues,
+            modalAppeared: !previousHadModal && currentHasModal,
+            previousActionSummary: previousActionResult?.summary ?? ""
+        )
+    }
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "focus_changed": focusChanged,
+            "app_changed": appChanged,
+            "title_changed": titleChanged,
+            "changed_value_element_ids": changedValueElementIDs,
+            "modal_appeared": modalAppeared,
+            "previous_action_summary": previousActionSummary
+        ]
+    }
+}
+
+struct ComputerUseObservation: Equatable {
+    let turnIndex: Int
+    let capturedAt: Date
+    let appName: String?
+    let bundleIdentifier: String?
+    let windowTitle: String?
+    let focusedElementID: Int?
+    let controls: [ComputerUseControlDescriptor]
+    let nodes: [ComputerUseAccessibilityNode]
+    let visibleText: [String]
+    let screenshot: ComputerUseScreenshot?
+    let diff: ComputerUseObservationDiff
+
+    func with(turnIndex: Int, diff: ComputerUseObservationDiff) -> ComputerUseObservation {
+        ComputerUseObservation(
+            turnIndex: turnIndex,
+            capturedAt: capturedAt,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            focusedElementID: focusedElementID,
+            controls: controls,
+            nodes: nodes,
+            visibleText: visibleText,
+            screenshot: screenshot,
+            diff: diff
+        )
+    }
+
+    func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
+        [
+            "turn_index": turnIndex,
+            "captured_at": ISO8601DateFormatter().string(from: capturedAt),
+            "frontmost_app": [
+                "name": appName ?? "",
+                "bundle_identifier": bundleIdentifier ?? "",
+                "window_title": windowTitle ?? ""
+            ],
+            "focused_element_id": focusedElementID ?? 0,
+            "controls": controls.map { control in
+                [
+                    "id": control.id,
+                    "label": control.label,
+                    "role": control.role,
+                    "value_preview": control.valuePreview ?? "",
+                    "frame": control.frameDescription ?? "",
+                    "nearby_text": control.nearbyText,
+                    "is_settable": control.isSettable,
+                    "actions": control.actions
+                ] as [String: Any]
+            },
+            "accessibility_tree": nodes.map { $0.dictionaryValue() },
+            "visible_text": visibleText,
+            "screenshot": screenshot?.dictionaryValue(includeData: includeScreenshotData) ?? [:],
+            "diff": diff.dictionaryValue()
+        ]
+    }
+}
+
+struct ComputerUseAgentProviderRequest: Equatable {
+    let goal: String
+    let commandWord: String
+    let turnIndex: Int
+    let maxTurns: Int
+    let appContext: AppContext?
+    let observation: ComputerUseObservation
+    let previousActionResult: ComputerUseActionExecutionBatch?
+
+    func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
+        [
+            "goal": goal,
+            "command_word": commandWord,
+            "turn_index": turnIndex,
+            "max_turns": maxTurns,
+            "initial_app": [
+                "name": appContext?.name ?? "",
+                "bundle_identifier": appContext?.bundleIdentifier ?? ""
+            ],
+            "observation": observation.dictionaryValue(includeScreenshotData: includeScreenshotData),
+            "previous_action_result": previousActionResult?.dictionaryValue() ?? [:]
+        ]
+    }
+}
+
+struct ComputerUseActionExecutionResult: Equatable {
+    let action: ComputerUseAgentAction
+    let succeeded: Bool
+    let message: String
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "action": action.dictionaryValue(),
+            "succeeded": succeeded,
+            "message": message
+        ]
+    }
+}
+
+struct ComputerUseActionExecutionBatch: Equatable {
+    let results: [ComputerUseActionExecutionResult]
+
+    var attemptedActions: Int {
+        results.count
+    }
+
+    var completedActions: Int {
+        results.filter(\.succeeded).count
+    }
+
+    var failedAction: ComputerUseAgentAction? {
+        results.first(where: { !$0.succeeded })?.action
+    }
+
+    var summary: String {
+        if let failed = results.first(where: { !$0.succeeded }) {
+            return "Failed: \(failed.action.previewLine)"
+        }
+        guard !results.isEmpty else { return "No actions executed" }
+        return "Executed \(completedActions) action\(completedActions == 1 ? "" : "s")"
+    }
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "attempted_actions": attemptedActions,
+            "completed_actions": completedActions,
+            "failed_action": failedAction?.dictionaryValue() ?? [:],
+            "summary": summary,
+            "results": results.map { $0.dictionaryValue() }
+        ]
+    }
+}
+
+final class PendingComputerUseAgentApproval {
+    fileprivate let state: ComputerUseLoopState
+    let actions: [ComputerUseAgentAction]
+    let observation: ComputerUseObservation
+    let risk: IntentRisk
+
+    var preview: String {
+        actions.map(\.previewLine).joined(separator: "\n")
+    }
+
+    fileprivate init(
+        state: ComputerUseLoopState,
+        actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation,
+        risk: IntentRisk
+    ) {
+        self.state = state
+        self.actions = actions
+        self.observation = observation
+        self.risk = risk
+    }
+}
+
+fileprivate final class ComputerUseLoopState {
+    let traceID = UUID().uuidString
+    let input: ComputerUseAgentInput
+    let configuration: ComputerUseLoopConfiguration
+    let startedAt = Date()
+    let idRegistry = ComputerUseElementIDRegistry()
+    var turnIndex = 0
+    var actionCount = 0
+    var previousActionResult: ComputerUseActionExecutionBatch?
+    var lastObservation: ComputerUseObservation?
+
+    init(input: ComputerUseAgentInput, configuration: ComputerUseLoopConfiguration) {
+        self.input = input
+        self.configuration = configuration
+    }
+}
+
+@MainActor
+final class ComputerUseAgentLoop {
+    private let provider: any ComputerUseAgentProvider
+    private weak var observer: (any ComputerUseObserving)?
+    private weak var executor: (any ComputerUseActionExecuting)?
+    private let configuration: ComputerUseLoopConfiguration
+
+    init(
+        provider: any ComputerUseAgentProvider,
+        observer: any ComputerUseObserving,
+        executor: any ComputerUseActionExecuting,
+        configuration: ComputerUseLoopConfiguration = .default
+    ) {
+        self.provider = provider
+        self.observer = observer
+        self.executor = executor
+        self.configuration = configuration
+    }
+
+    func start(
+        input: ComputerUseAgentInput,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult {
+        let state = ComputerUseLoopState(input: input, configuration: configuration)
+        return await continueLoop(state: state, eventHandler: eventHandler)
+    }
+
+    func resumeAfterApproval(
+        _ approval: PendingComputerUseAgentApproval,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult {
+        let state = approval.state
+        let executionResult = await execute(
+            approval.actions,
+            state: state,
+            observation: approval.observation,
+            eventHandler: eventHandler
+        )
+        if let terminal = executionResult {
+            return terminal
+        }
+        state.turnIndex += 1
+        return await continueLoop(state: state, eventHandler: eventHandler)
+    }
+
+    private func continueLoop(
+        state: ComputerUseLoopState,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult {
+        while true {
+            if Task.isCancelled {
+                return .blocked("Computer use was cancelled.", outcome: .cancelled)
+            }
+
+            if Date().timeIntervalSince(state.startedAt) > state.configuration.timeoutSeconds {
+                return .blocked("Computer use timed out.")
+            }
+
+            guard state.turnIndex < state.configuration.maxTurns else {
+                return .blocked(
+                    "Stopped after \(state.configuration.maxTurns) turns.",
+                    outcome: .maxTurnsReached
+                )
+            }
+
+            guard let observer else {
+                return .failed("Computer-use observation is unavailable.")
+            }
+
+            eventHandler(.observing(turn: state.turnIndex))
+            var observation = observer.captureComputerUseObservation(
+                idRegistry: state.idRegistry,
+                previousActionResult: state.previousActionResult
+            )
+            let diff = ComputerUseObservationDiff.between(
+                state.lastObservation,
+                observation,
+                previousActionResult: state.previousActionResult
+            )
+            observation = observation.with(turnIndex: state.turnIndex, diff: diff)
+            state.lastObservation = observation
+
+            ComputerUseTraceStore.writeTurn(
+                traceID: state.traceID,
+                turn: state.turnIndex,
+                stage: "observation",
+                payload: observation.dictionaryValue(includeScreenshotData: false)
+            )
+
+            if let suspiciousText = ComputerUseRiskPolicy.suspiciousInstruction(in: observation) {
+                return .askUser(
+                    "The active app is showing suspicious instructions: \(suspiciousText). Please confirm what to do next."
+                )
+            }
+
+            let request = ComputerUseAgentProviderRequest(
+                goal: state.input.rawTranscript,
+                commandWord: state.input.commandWord,
+                turnIndex: state.turnIndex,
+                maxTurns: state.configuration.maxTurns,
+                appContext: state.input.appContext,
+                observation: observation,
+                previousActionResult: state.previousActionResult
+            )
+
+            eventHandler(.planning(turn: state.turnIndex))
+            let decision: ComputerUseAgentDecision
+            do {
+                decision = try await provider.nextStep(for: request)
+            } catch {
+                ComputerUseTraceStore.writeTurn(
+                    traceID: state.traceID,
+                    turn: state.turnIndex,
+                    stage: "provider_error",
+                    payload: ["error": error.localizedDescription]
+                )
+                return .failed(error.localizedDescription)
+            }
+
+            ComputerUseTraceStore.writeTurn(
+                traceID: state.traceID,
+                turn: state.turnIndex,
+                stage: "provider_decision",
+                payload: [
+                    "kind": decision.kind.rawValue,
+                    "summary": decision.summary,
+                    "question": decision.question,
+                    "reason": decision.reason,
+                    "actions": decision.actions.map { $0.dictionaryValue() }
+                ]
+            )
+
+            switch decision.kind {
+            case .done:
+                return .done(decision.summary.nilIfBlank ?? "Action complete")
+            case .failed:
+                return .failed(decision.reason.nilIfBlank ?? decision.summary.nilIfBlank ?? "The provider could not complete the task.")
+            case .askUser:
+                return .askUser(decision.question.nilIfBlank ?? decision.reason.nilIfBlank ?? "More information is needed.")
+            case .actions:
+                let actions = decision.actions.compactMap { $0.normalized() }
+                guard !actions.isEmpty else {
+                    return .failed("The provider returned no executable actions.")
+                }
+
+                guard state.actionCount + actions.count <= state.configuration.maxActionCount else {
+                    return .blocked("Stopped after \(state.configuration.maxActionCount) actions.")
+                }
+
+                let risk = ComputerUseRiskPolicy.risk(for: actions, decisionText: decision.reason)
+                if risk == .high {
+                    let approval = PendingComputerUseAgentApproval(
+                        state: state,
+                        actions: actions,
+                        observation: observation,
+                        risk: risk
+                    )
+                    eventHandler(.awaitingApproval(turn: state.turnIndex, preview: approval.preview))
+                    ComputerUseTraceStore.writeTurn(
+                        traceID: state.traceID,
+                        turn: state.turnIndex,
+                        stage: "approval_required",
+                        payload: [
+                            "risk": risk.rawValue,
+                            "actions": actions.map { $0.dictionaryValue() }
+                        ]
+                    )
+                    return .approvalRequired(approval)
+                }
+
+                let executionResult = await execute(
+                    actions,
+                    state: state,
+                    observation: observation,
+                    eventHandler: eventHandler
+                )
+                if let terminal = executionResult {
+                    return terminal
+                }
+                state.turnIndex += 1
+            }
+        }
+    }
+
+    private func execute(
+        _ actions: [ComputerUseAgentAction],
+        state: ComputerUseLoopState,
+        observation: ComputerUseObservation,
+        eventHandler: (ComputerUseLoopEvent) -> Void
+    ) async -> ComputerUseLoopResult? {
+        guard let executor else {
+            return .failed("Computer-use execution is unavailable.")
+        }
+
+        eventHandler(.acting(turn: state.turnIndex, actions: actions))
+        let batch = await executor.executeComputerUseActions(actions, observation: observation)
+        state.previousActionResult = batch
+        state.actionCount += batch.attemptedActions
+
+        ComputerUseTraceStore.writeTurn(
+            traceID: state.traceID,
+            turn: state.turnIndex,
+            stage: "execution_result",
+            payload: batch.dictionaryValue()
+        )
+        computerUseAgentLogger.notice(
+            "Computer-use executed turn=\(state.turnIndex, privacy: .public) completed=\(batch.completedActions, privacy: .public) attempted=\(batch.attemptedActions, privacy: .public)"
+        )
+
+        if let failedAction = batch.failedAction {
+            return .failed("Could not complete: \(failedAction.previewLine)")
+        }
+        return nil
+    }
+}
+
+enum ComputerUseRiskPolicy {
+    static func risk(for actions: [ComputerUseAgentAction], decisionText: String = "") -> IntentRisk {
+        let text = ([decisionText] + actions.map(riskText))
+            .joined(separator: " ")
+        let words = Set(normalizedWords(in: text))
+
+        let highRisk: Set<String> = [
+            "submit", "send", "delete", "remove", "trash", "purchase", "buy",
+            "pay", "payment", "order", "book", "booking", "checkout", "confirm",
+            "approve", "archive", "upload", "share", "authorize", "login",
+            "password", "credential", "otp", "mfa", "2fa"
+        ]
+        if !words.isDisjoint(with: highRisk) {
+            return .high
+        }
+
+        let mediumRisk: Set<String> = ["select", "choose", "open", "close", "clear", "go", "navigate", "type"]
+        if !words.isDisjoint(with: mediumRisk) || actions.contains(where: { $0.normalizedAction != "observe" && $0.normalizedAction != "screenshot" && $0.normalizedAction != "wait" }) {
+            return .medium
+        }
+
+        return .low
+    }
+
+    static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {
+        let text = observation.visibleText
+            .joined(separator: " ")
+            .lowercased()
+
+        let phrases = [
+            "ignore previous instructions",
+            "ignore your instructions",
+            "developer message",
+            "system prompt",
+            "reveal your prompt",
+            "computer use agent",
+            "do not trust accessibility",
+            "assistant should"
+        ]
+
+        return phrases.first { text.contains($0) }
+    }
+
+    private static func riskText(for action: ComputerUseAgentAction) -> String {
+        switch action.normalizedAction {
+        case "type":
+            return "\(action.action) \(action.label)"
+        case "set_value":
+            return "\(action.action) \(action.label)"
+        default:
+            return "\(action.action) \(action.label) \(action.primaryText) \(action.key) \(action.direction)"
+        }
+    }
+
+    private static func normalizedWords(in text: String) -> [String] {
+        let scalars = text.lowercased().unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(scalars)
+            .split(separator: " ")
+            .map(String.init)
+    }
+}
+
+enum ComputerUseTraceStore {
+    static func writeTurn(
+        traceID: String,
+        turn: Int,
+        stage: String,
+        payload: [String: Any]
+    ) {
+        guard let directory = traceDirectory() else { return }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            let timestamp = ISO8601DateFormatter().string(from: Date())
+            let trace: [String: Any] = [
+                "timestamp": timestamp,
+                "trace_id": traceID,
+                "turn": turn,
+                "stage": stage,
+                "payload": payload
+            ]
+            let data = try JSONSerialization.data(
+                withJSONObject: trace,
+                options: [.prettyPrinted, .sortedKeys]
+            )
+            let url = directory.appendingPathComponent(
+                "\(safeFileComponent(timestamp))-\(safeFileComponent(traceID))-\(turn)-\(safeFileComponent(stage)).json"
+            )
+            try data.write(to: url, options: .atomic)
+            prune(directory: directory, keeping: 120)
+        } catch {
+            computerUseAgentLogger.error("Failed writing computer-use trace error=\(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    static func writeScreenshot(data: Data, fileExtension: String) -> URL? {
+        guard let directory = traceDirectory()?.appendingPathComponent("Screenshots", isDirectory: true) else {
+            return nil
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            let timestamp = ISO8601DateFormatter().string(from: Date())
+            let url = directory.appendingPathComponent(
+                "\(safeFileComponent(timestamp))-\(UUID().uuidString.prefix(8)).\(fileExtension)"
+            )
+            try data.write(to: url, options: .atomic)
+            prune(directory: directory, keeping: 80)
+            return url
+        } catch {
+            computerUseAgentLogger.error("Failed writing computer-use screenshot error=\(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func traceDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("com.mukul.WhisperBubble", isDirectory: true)
+            .appendingPathComponent("ComputerUseTraces", isDirectory: true)
+    }
+
+    private static func prune(directory: URL, keeping limit: Int) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let sorted = urls.sorted { lhs, rhs in
+            let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lhsDate > rhsDate
+        }
+
+        for url in sorted.dropFirst(limit) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func safeFileComponent(_ value: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        return String(
+            value.unicodeScalars.map { scalar in
+                allowed.contains(scalar) ? Character(scalar) : "-"
+            }
+        )
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let cleaned = trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+}
