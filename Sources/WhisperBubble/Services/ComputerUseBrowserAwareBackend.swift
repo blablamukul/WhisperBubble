@@ -13,14 +13,46 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         self.browserBackend = browserBackend
     }
 
+    func beginComputerUseSession(appContext: AppContext?) async {
+        guard isChrome(appContext?.bundleIdentifier),
+              let sessionManager = browserBackend as? BrowserAutomationSessionManaging
+        else { return }
+
+        _ = await sessionManager.beginBrowserAutomationSession()
+    }
+
+    func endComputerUseSession() {
+        (browserBackend as? BrowserAutomationSessionManaging)?.endBrowserAutomationSession()
+    }
+
     func captureComputerUseObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
     ) async -> ComputerUseObservation {
+        let sessionManager = browserBackend as? BrowserAutomationSessionManaging
+        if let sessionManager {
+            await sessionManager.prepareBrowserAutomationSessionForObservation()
+        }
+
         let accessibilityObservation = await accessibilityBackend.captureComputerUseObservation(
             idRegistry: idRegistry,
             previousActionResult: previousActionResult
         )
+
+        if let sessionManager,
+           sessionManager.browserAutomationSessionTab != nil,
+           let webObservation = await browserBackend.captureBrowserSemanticObservation(
+            idRegistry: idRegistry,
+            previousActionResult: previousActionResult
+           ) {
+            return browserOnlyObservation(from: webObservation, capturedAt: accessibilityObservation.capturedAt)
+        }
+
+        if isChrome(accessibilityObservation.bundleIdentifier),
+           let sessionManager,
+           sessionManager.browserAutomationSessionTab == nil {
+            _ = await sessionManager.beginBrowserAutomationSession()
+        }
         guard isChrome(accessibilityObservation.bundleIdentifier),
               let webObservation = await browserBackend.captureBrowserSemanticObservation(
                 idRegistry: idRegistry,
@@ -37,10 +69,20 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         _ actions: [ComputerUseAgentAction],
         observation: ComputerUseObservation
     ) async -> ComputerUseActionExecutionBatch {
+        let actions = ComputerUseBrowserNavigationRewriter.rewrite(actions, observation: observation)
         guard let webObservation = observation.webSemantics,
               webObservation.status == .connected,
-              !webObservation.nodes.isEmpty
+              (!webObservation.nodes.isEmpty || actions.contains(where: Self.canRunWithoutDOMTarget))
         else {
+            if isChrome(observation.bundleIdentifier) {
+                return ComputerUseActionExecutionBatch(results: actions.map {
+                    ComputerUseActionExecutionResult(
+                        action: $0,
+                        succeeded: false,
+                        message: "Chrome DOM adapter is unavailable; AX fallback blocked for Chrome adapter workflow."
+                    )
+                })
+            }
             return await accessibilityBackend.executeComputerUseActions(actions, observation: observation)
         }
 
@@ -56,19 +98,24 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                 if let failedIndex = browserBatch.results.firstIndex(where: { !$0.succeeded }) {
                     results.append(contentsOf: browserBatch.results.prefix(failedIndex))
                     let remainingActions = Array(group.actions.dropFirst(failedIndex))
-                    let fallbackBatch = await accessibilityBackend.executeComputerUseActions(
-                        remainingActions.map { accessibilityFallbackAction($0, webObservation: webObservation) },
-                        observation: observation
-                    )
-                    results.append(contentsOf: mergedFallbackResults(
+                    results.append(contentsOf: blockedFallbackResults(
                         originalActions: remainingActions,
-                        browserFailure: browserBatch.results[failedIndex],
-                        fallbackBatch: fallbackBatch
+                        browserFailure: browserBatch.results[failedIndex]
                     ))
                 } else {
                     results.append(contentsOf: browserBatch.results)
                 }
             } else {
+                if isChrome(observation.bundleIdentifier), observation.webSemantics != nil {
+                    results.append(contentsOf: group.actions.map {
+                        ComputerUseActionExecutionResult(
+                            action: $0,
+                            succeeded: false,
+                            message: "AX action blocked for Chrome adapter workflow."
+                        )
+                    })
+                    break
+                }
                 let batch = await accessibilityBackend.executeComputerUseActions(
                     group.actions,
                     observation: observation
@@ -89,7 +136,10 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
     ) -> [(usesBrowser: Bool, actions: [ComputerUseAgentAction])] {
         var groups: [(Bool, [ComputerUseAgentAction])] = []
         for action in actions {
-            let usesBrowser = shouldUseBrowser(action, webTargetIDs: webTargetIDs)
+            let usesBrowser = ComputerUseBrowserActionRouter.usesBrowser(
+                action,
+                webTargetIDs: webTargetIDs
+            )
             if let last = groups.last,
                last.0 == usesBrowser {
                 groups[groups.count - 1].1.append(action)
@@ -100,63 +150,46 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         return groups.map { (usesBrowser: $0.0, actions: $0.1) }
     }
 
-    private func shouldUseBrowser(
-        _ action: ComputerUseAgentAction,
-        webTargetIDs: Set<Int>
-    ) -> Bool {
-        if action.elementID > 0 {
-            return webTargetIDs.contains(action.elementID)
-        }
+    private static func canRunWithoutDOMTarget(_ action: ComputerUseAgentAction) -> Bool {
         switch action.normalizedAction {
-        case "wait", "observe", "screenshot":
+        case "navigate", "wait", "observe", "screenshot":
             return true
         default:
             return false
         }
     }
 
-    private func accessibilityFallbackAction(
-        _ action: ComputerUseAgentAction,
-        webObservation: ComputerUseWebSemanticObservation
-    ) -> ComputerUseAgentAction {
-        guard let node = webObservation.nodes.first(where: { $0.id == action.elementID }) else {
-            return action
-        }
-
-        var fallback = action
-        fallback.elementID = 0
-        if cleaned(fallback.label) == nil {
-            fallback.label = cleaned(node.accessibleName)
-                ?? cleaned(node.label)
-                ?? cleaned(node.placeholder)
-                ?? cleaned(node.textPreview)
-                ?? node.role
-        }
-        return fallback
-    }
-
-    private func mergedFallbackResults(
+    private func blockedFallbackResults(
         originalActions: [ComputerUseAgentAction],
-        browserFailure: ComputerUseActionExecutionResult,
-        fallbackBatch: ComputerUseActionExecutionBatch
+        browserFailure: ComputerUseActionExecutionResult
     ) -> [ComputerUseActionExecutionResult] {
-        originalActions.enumerated().map { index, originalAction in
-            guard index < fallbackBatch.results.count else {
-                return ComputerUseActionExecutionResult(
-                    action: originalAction,
-                    succeeded: false,
-                    message: "Chrome DOM failed: \(browserFailure.message); AX fallback did not return a result."
-                )
-            }
-            let fallbackResult = fallbackBatch.results[index]
-            return ComputerUseActionExecutionResult(
+        originalActions.map { originalAction in
+            ComputerUseActionExecutionResult(
                 action: originalAction,
-                succeeded: fallbackResult.succeeded,
-                message: fallbackResult.succeeded
-                    ? "Chrome DOM failed: \(browserFailure.message); AX fallback OK."
-                    : "Chrome DOM failed: \(browserFailure.message); AX fallback failed: \(fallbackResult.message)"
+                succeeded: false,
+                message: "Chrome DOM failed: \(browserFailure.message); AX fallback blocked for Chrome adapter workflow."
             )
         }
+    }
+
+    private func browserOnlyObservation(
+        from webObservation: ComputerUseWebSemanticObservation,
+        capturedAt: Date
+    ) -> ComputerUseObservation {
+        ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: capturedAt,
+            appName: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            windowTitle: webObservation.page.title,
+            focusedElementID: webObservation.activeElementID,
+            controls: [],
+            nodes: [],
+            visibleText: webObservation.visibleText,
+            webSemantics: webObservation,
+            screenshot: nil,
+            diff: .empty
+        )
     }
 
     private func isChrome(_ bundleIdentifier: String?) -> Bool {
@@ -164,10 +197,5 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         return bundleIdentifier == "com.google.Chrome"
             || bundleIdentifier == "com.google.Chrome.canary"
             || bundleIdentifier.contains("Chromium")
-    }
-
-    private func cleaned(_ value: String) -> String? {
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
     }
 }

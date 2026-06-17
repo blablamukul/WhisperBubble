@@ -5,6 +5,20 @@ struct ComputerUseGoalState: Equatable {
     let constraints: [ComputerUseGoalConstraint]
     let checklist: [String]
 
+    init(taskType: String, constraints: [ComputerUseGoalConstraint]) {
+        let cleanedTaskType = taskType
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: #"\s+"#, with: "_", options: .regularExpression)
+        let cleanedConstraints = constraints.filter {
+            !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        self.taskType = cleanedTaskType.isEmpty ? "computer_use" : cleanedTaskType
+        self.constraints = cleanedConstraints
+        self.checklist = Self.checklist(for: cleanedConstraints)
+    }
+
     init(rawTranscript: String, now: Date = Date(), calendar: Calendar = .current) {
         let instruction = Self.cleanedInstruction(rawTranscript)
         let parsedConstraints = Self.constraints(in: instruction, now: now, calendar: calendar)

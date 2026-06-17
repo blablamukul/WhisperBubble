@@ -76,10 +76,10 @@ struct ComputerUseLoopConfiguration: Equatable {
 }
 
 enum ComputerUseLoopEvent: Equatable {
-    case observing(turn: Int)
-    case planning(turn: Int)
-    case acting(turn: Int, actions: [ComputerUseAgentAction])
-    case awaitingApproval(turn: Int, preview: String)
+    case observing(turn: Int, adapter: ComputerUseAdapterIndicator?)
+    case planning(turn: Int, adapter: ComputerUseAdapterIndicator?)
+    case acting(turn: Int, actions: [ComputerUseAgentAction], adapter: ComputerUseAdapterIndicator?)
+    case awaitingApproval(turn: Int, preview: String, adapter: ComputerUseAdapterIndicator?)
 }
 
 enum ComputerUseLoopOutcome: Equatable {
@@ -275,6 +275,8 @@ struct ComputerUseAgentAction: Equatable, Codable {
             return "Type into \(targetPreview)"
         case "set_value":
             return "Set \(targetPreview)"
+        case "navigate":
+            return "Navigate to \(primaryText.nilIfBlank ?? targetPreview)"
         case "select":
             let selected = primaryText.nilIfBlank
             return selected.map { "Select \($0) in \(targetPreview)" } ?? "Select \(targetPreview)"
@@ -362,6 +364,7 @@ struct ComputerUseAgentAction: Equatable, Codable {
         "focus",
         "type",
         "set_value",
+        "navigate",
         "select",
         "press_key",
         "scroll",
@@ -1031,7 +1034,8 @@ final class ComputerUseAgentLoop {
                 return .failed("Computer-use observation is unavailable.")
             }
 
-            eventHandler(.observing(turn: state.turnIndex))
+            let previousAdapter = state.lastObservation.flatMap(Self.adapterIndicator)
+            eventHandler(.observing(turn: state.turnIndex, adapter: previousAdapter))
             var observation = await observer.captureComputerUseObservation(
                 idRegistry: state.idRegistry,
                 previousActionResult: state.previousActionResult
@@ -1043,6 +1047,10 @@ final class ComputerUseAgentLoop {
             )
             observation = observation.with(turnIndex: state.turnIndex, diff: diff)
             state.lastObservation = observation
+            let observationAdapter = Self.adapterIndicator(for: observation)
+            if observationAdapter != previousAdapter {
+                eventHandler(.observing(turn: state.turnIndex, adapter: observationAdapter))
+            }
 
             ComputerUseTraceStore.writeTurn(
                 traceID: state.traceID,
@@ -1050,6 +1058,35 @@ final class ComputerUseAgentLoop {
                 stage: "observation",
                 payload: observation.dictionaryValue(includeScreenshotData: false)
             )
+
+            if Self.isChromeApp(state.input.appContext?.bundleIdentifier),
+               observation.webSemantics == nil {
+                ComputerUseTraceStore.writeTurn(
+                    traceID: state.traceID,
+                    turn: state.turnIndex,
+                    stage: "chrome_adapter_unavailable",
+                    payload: [
+                        "initial_bundle_identifier": state.input.appContext?.bundleIdentifier ?? "",
+                        "observed_bundle_identifier": observation.bundleIdentifier ?? "",
+                        "reason": "Chrome workflow has no Chrome DOM adapter observation; AX fallback is disabled."
+                    ]
+                )
+                return .failed("Chrome adapter is unavailable; refusing AX fallback for Chrome workflow.")
+            }
+
+            if Self.isWhisperBubbleObservation(observation),
+               ComputerUseBackendSelector.preferredBackend(for: observation) != .chromeDOM {
+                ComputerUseTraceStore.writeTurn(
+                    traceID: state.traceID,
+                    turn: state.turnIndex,
+                    stage: "self_control_blocked",
+                    payload: [
+                        "bundle_identifier": observation.bundleIdentifier ?? "",
+                        "reason": "Computer-use agent is not allowed to control WhisperBubble itself."
+                    ]
+                )
+                return .failed("Computer use cannot control WhisperBubble itself.")
+            }
 
             if let suspiciousText = ComputerUseRiskPolicy.suspiciousInstruction(in: observation) {
                 return .askUser(
@@ -1063,7 +1100,11 @@ final class ComputerUseAgentLoop {
                     host: host,
                     observation: observation
                 )
-                eventHandler(.awaitingApproval(turn: state.turnIndex, preview: approval.preview))
+                eventHandler(.awaitingApproval(
+                    turn: state.turnIndex,
+                    preview: approval.preview,
+                    adapter: .chromeExtension
+                ))
                 return .browserHostApprovalRequired(approval)
             }
 
@@ -1078,7 +1119,7 @@ final class ComputerUseAgentLoop {
                 previousActionResult: state.previousActionResult
             )
 
-            eventHandler(.planning(turn: state.turnIndex))
+            eventHandler(.planning(turn: state.turnIndex, adapter: observationAdapter))
             let decision: ComputerUseAgentDecision
             do {
                 decision = try await provider.nextStep(for: request)
@@ -1138,7 +1179,11 @@ final class ComputerUseAgentLoop {
                         observation: observation,
                         risk: risk
                     )
-                    eventHandler(.awaitingApproval(turn: state.turnIndex, preview: approval.preview))
+                    eventHandler(.awaitingApproval(
+                        turn: state.turnIndex,
+                        preview: approval.preview,
+                        adapter: Self.adapterIndicator(for: actions, observation: observation)
+                    ))
                     ComputerUseTraceStore.writeTurn(
                         traceID: state.traceID,
                         turn: state.turnIndex,
@@ -1187,7 +1232,11 @@ final class ComputerUseAgentLoop {
             return .failed("Computer-use execution is unavailable.")
         }
 
-        eventHandler(.acting(turn: state.turnIndex, actions: actions))
+        eventHandler(.acting(
+            turn: state.turnIndex,
+            actions: actions,
+            adapter: Self.adapterIndicator(for: actions, observation: observation)
+        ))
         let batch = await executor.executeComputerUseActions(actions, observation: observation)
         state.previousActionResult = batch
         state.actionCount += batch.attemptedActions
@@ -1206,6 +1255,46 @@ final class ComputerUseAgentLoop {
             return .failed("Could not complete: \(failedAction.previewLine)")
         }
         return nil
+    }
+
+    private static func adapterIndicator(for observation: ComputerUseObservation) -> ComputerUseAdapterIndicator? {
+        ComputerUseBackendSelector.preferredBackend(for: observation) == .chromeDOM
+            ? .chromeExtension
+            : nil
+    }
+
+    private static func isWhisperBubbleObservation(_ observation: ComputerUseObservation) -> Bool {
+        guard let bundleIdentifier = observation.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleIdentifier.isEmpty
+        else {
+            return false
+        }
+        if bundleIdentifier == "com.mukul.WhisperBubble" {
+            return true
+        }
+        if let mainBundleIdentifier = Bundle.main.bundleIdentifier,
+           bundleIdentifier == mainBundleIdentifier {
+            return true
+        }
+        return false
+    }
+
+    private static func isChromeApp(_ bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        return bundleIdentifier == "com.google.Chrome"
+            || bundleIdentifier == "com.google.Chrome.canary"
+            || bundleIdentifier.contains("Chromium")
+    }
+
+    private static func adapterIndicator(
+        for actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) -> ComputerUseAdapterIndicator? {
+        if let webSemantics = observation.webSemantics,
+           ComputerUseBrowserActionRouter.usesBrowser(actions, webObservation: webSemantics) {
+            return .chromeExtension
+        }
+        return adapterIndicator(for: observation)
     }
 }
 

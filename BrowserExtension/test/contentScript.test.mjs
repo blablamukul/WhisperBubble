@@ -242,6 +242,12 @@ function fixtureDocument() {
   const title = new FakeElement("h2", {}, { innerText: "Checkout" });
   const nameLabel = new FakeElement("label", { for: "fullName" }, { innerText: "Full name" });
   const nameInput = new FakeElement("input", { id: "fullName", name: "customer_name", placeholder: "Name" });
+  const messageBody = new FakeElement(
+    "div",
+    { "aria-label": "Message Body", contenteditable: "true", role: "textbox" },
+    { innerText: "Old draft" }
+  );
+  delete messageBody.value;
   const hiddenButton = new FakeElement("button", {}, {
     innerText: "Hidden",
     display: "none"
@@ -254,10 +260,10 @@ function fixtureDocument() {
     ]
   });
   form.ownerDocument = document;
-  form.append(title, nameLabel, nameInput, hiddenButton, newsletter, country);
+  form.append(title, nameLabel, nameInput, messageBody, hiddenButton, newsletter, country);
   document.body.append(form);
   document.attach(document.body);
-  return { document, nameInput, hiddenButton, newsletter, country };
+  return { document, nameInput, messageBody, hiddenButton, newsletter, country };
 }
 
 test("collectDOMSnapshot extracts labels, form context, stable keys, and filters hidden controls", async () => {
@@ -278,6 +284,32 @@ test("collectDOMSnapshot extracts labels, form context, stable keys, and filters
   assert.equal(adapter.findTarget({ stable_key: "input:fullName" }), nameInput);
 });
 
+test("collectDOMSnapshot prioritizes visible dialog fields over earlier page noise", async () => {
+  const document = new FakeDocument();
+  for (let index = 0; index < 260; index += 1) {
+    document.body.append(new FakeElement("a", { href: `#row-${index}`, "aria-label": `Inbox row ${index}` }, {
+      innerText: `Inbox row ${index}`
+    }));
+  }
+
+  const dialog = new FakeElement("div", { role: "dialog", "aria-label": "Compose: New Message" });
+  const subject = new FakeElement("input", { name: "subjectbox", "aria-label": "Subject" });
+  const messageBody = new FakeElement(
+    "div",
+    { role: "textbox", "aria-label": "Message Body", contenteditable: "true" }
+  );
+  delete messageBody.value;
+  document.body.append(dialog);
+  dialog.append(subject, messageBody);
+
+  const adapter = await loadAdapter(document);
+  const snapshot = adapter.collectDOMSnapshot();
+
+  assert.equal(snapshot.nodes.length, 240);
+  assert.ok(snapshot.nodes.some((node) => node.stable_key === "input:subjectbox"));
+  assert.ok(snapshot.nodes.some((node) => node.stable_key === "div:Message Body"));
+});
+
 test("executeDOMActions updates values, select fields, and checkbox state with DOM events", async () => {
   const { document, nameInput, newsletter, country } = fixtureDocument();
   const adapter = await loadAdapter(document);
@@ -295,6 +327,21 @@ test("executeDOMActions updates values, select fields, and checkbox state with D
   assert.equal(document.activeElement, newsletter);
   assert.ok(nameInput.events.some((event) => event.type === "input"));
   assert.ok(country.events.some((event) => event.type === "change"));
+});
+
+test("executeDOMActions replaces contenteditable text for set_value", async () => {
+  const { document, messageBody } = fixtureDocument();
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "set_value", stable_key: "div:Message Body", text: "Fresh draft" },
+    { action: "set_value", stable_key: "div:Message Body", text: "Final draft" }
+  ]);
+
+  assert.deepEqual(results.map((result) => result.succeeded), [true, true]);
+  assert.equal(messageBody.innerText, "Final draft");
+  assert.equal(messageBody.textContent, "Final draft");
+  assert.ok(messageBody.events.some((event) => event.type === "input"));
 });
 
 test("executeDOMActions stops after first failed target lookup", async () => {

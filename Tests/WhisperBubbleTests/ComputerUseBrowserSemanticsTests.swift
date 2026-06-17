@@ -136,6 +136,55 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertEqual(observation.nodes[1].iframePath, "https://example.test/embedded")
     }
 
+    func testDuplicateBrowserStableKeysGetUniqueNodeIDs() throws {
+        let registry = ComputerUseElementIDRegistry()
+        let first = BrowserDOMSnapshot(
+            page: Self.page(url: "https://mail.google.com/mail/u/0/#inbox"),
+            nodes: [
+                BrowserDOMNodeSnapshot(
+                    stableKey: "div:More",
+                    role: "button",
+                    tag: "div",
+                    ariaLabel: "More",
+                    domPath: "body > div:nth-of-type(1) > div:nth-of-type(2)"
+                ),
+                BrowserDOMNodeSnapshot(
+                    stableKey: "div:More",
+                    role: "button",
+                    tag: "div",
+                    ariaLabel: "More",
+                    domPath: "body > div:nth-of-type(1) > div:nth-of-type(3)"
+                )
+            ]
+        )
+        let second = BrowserDOMSnapshot(
+            page: first.page,
+            nodes: [
+                BrowserDOMNodeSnapshot(
+                    stableKey: "div:More",
+                    role: "button",
+                    tag: "div",
+                    ariaLabel: "More options",
+                    domPath: "body > div:nth-of-type(1) > div:nth-of-type(2)"
+                ),
+                BrowserDOMNodeSnapshot(
+                    stableKey: "div:More",
+                    role: "button",
+                    tag: "div",
+                    ariaLabel: "More actions",
+                    domPath: "body > div:nth-of-type(1) > div:nth-of-type(3)"
+                )
+            ]
+        )
+
+        let firstObservation = BrowserDOMSnapshotNormalizer.normalize(first, idRegistry: registry, fullAccess: true)
+        let secondObservation = BrowserDOMSnapshotNormalizer.normalize(second, idRegistry: registry, fullAccess: true)
+
+        XCTAssertEqual(firstObservation.nodes.count, 2)
+        XCTAssertEqual(Set(firstObservation.nodes.map(\.id)).count, 2)
+        XCTAssertEqual(firstObservation.nodes.map(\.id), secondObservation.nodes.map(\.id))
+    }
+
     func testBlockedHostKeepsDOMNodesNonActionable() throws {
         let registry = ComputerUseElementIDRegistry()
         let policy = ComputerUseBrowserHostPolicy(
@@ -240,6 +289,13 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertEqual(decoded["tab_id"] as? Int, 42)
         XCTAssertEqual(decoded["host"] as? String, "mail.google.com")
         XCTAssertEqual(decoded["full_access"] as? Bool, true)
+
+        let activate = ComputerUseBrowserNativeMessage(kind: .activateTab, tabID: 42)
+        XCTAssertEqual(activate.dictionaryValue()["type"] as? String, "activate_tab")
+
+        let create = ComputerUseBrowserNativeMessage(kind: .createTab, url: "about:blank")
+        XCTAssertEqual(create.dictionaryValue()["type"] as? String, "create_tab")
+        XCTAssertEqual(create.dictionaryValue()["url"] as? String, "about:blank")
     }
 
     func testBackendSelectorFallsBackWhenDOMIsUnavailable() {
@@ -270,7 +326,7 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
     }
 
     @MainActor
-    func testBrowserAwareBackendFallsBackToAccessibilityWhenDOMActionFails() async {
+    func testBrowserAwareBackendDoesNotFallbackToAccessibilityWhenDOMActionFails() async {
         let webNode = Self.webNode(id: 42, accessibleName: "Submit order")
         let webSemantics = ComputerUseWebSemanticObservation(
             status: .connected,
@@ -310,12 +366,10 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         )
 
         XCTAssertEqual(browser.executedActions, [[ComputerUseAgentAction(action: "click", elementID: 42)]])
-        XCTAssertEqual(accessibility.executedActions.count, 1)
-        XCTAssertEqual(accessibility.executedActions.first?.first?.elementID, 0)
-        XCTAssertEqual(accessibility.executedActions.first?.first?.label, "Submit order")
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
         XCTAssertEqual(batch.results.count, 1)
-        XCTAssertTrue(batch.results[0].succeeded)
-        XCTAssertTrue(batch.results[0].message.contains("AX fallback OK"))
+        XCTAssertFalse(batch.results[0].succeeded)
+        XCTAssertTrue(batch.results[0].message.contains("AX fallback blocked"))
         XCTAssertEqual(batch.results[0].action.elementID, 42)
     }
 
@@ -345,6 +399,209 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
 
         XCTAssertEqual(batch.results, [ComputerUseActionExecutionResult(action: action, succeeded: true, message: "OK")])
         XCTAssertTrue(accessibility.executedActions.isEmpty)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendBlocksAccessibilityWhenChromeHasNoDOMAdapterObservation() async {
+        let observation = Self.observation(webSemantics: nil)
+        let action = ComputerUseAgentAction(action: "type", elementID: 1, label: "Address and search bar", text: "mail.google.com")
+        let accessibility = FakeAccessibilityBackend(
+            observation: observation,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: action, succeeded: true, message: "OK")
+            ]
+        )
+        let browser = FakeBrowserBackend(executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([action], observation: observation)
+
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
+        XCTAssertFalse(batch.results[0].succeeded)
+        XCTAssertTrue(batch.results[0].message.contains("Chrome DOM adapter is unavailable"))
+    }
+
+    @MainActor
+    func testBrowserAwareBackendClaimsAndPreparesChromeSession() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://mail.google.com/mail/u/0/#inbox"),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 88, accessibleName: "Compose")],
+            visibleText: ["Compose"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        var order: [String] = []
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        accessibility.onCapture = {
+            order.append("accessibility")
+        }
+        let browser = FakeBrowserBackend(webObservation: webSemantics, executionResults: [])
+        browser.onPrepareSession = {
+            order.append("prepare")
+        }
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        await backend.beginComputerUseSession(appContext: AppContext(
+            name: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            processIdentifier: nil
+        ))
+        _ = await backend.captureComputerUseObservation(
+            idRegistry: ComputerUseElementIDRegistry(),
+            previousActionResult: nil
+        )
+
+        XCTAssertEqual(browser.beginSessionCount, 1)
+        XCTAssertEqual(order, ["prepare", "accessibility"])
+    }
+
+    @MainActor
+    func testBrowserAwareBackendUsesClaimedTabEvenWhenWhisperBubbleIsFrontmost() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://mail.google.com/mail/u/0/#inbox?compose=new"),
+            activeElementID: 90,
+            nodes: [Self.webNode(id: 90, accessibleName: "To recipients")],
+            visibleText: ["To recipients", "Message Body"]
+        )
+        let accessibility = FakeAccessibilityBackend(
+            observation: Self.whisperBubbleObservation(),
+            executionResults: []
+        )
+        let browser = FakeBrowserBackend(webObservation: webSemantics, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        await backend.beginComputerUseSession(appContext: AppContext(
+            name: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            processIdentifier: nil
+        ))
+        let observation = await backend.captureComputerUseObservation(
+            idRegistry: ComputerUseElementIDRegistry(),
+            previousActionResult: nil
+        )
+
+        XCTAssertEqual(observation.bundleIdentifier, "com.google.Chrome")
+        XCTAssertEqual(observation.webSemantics?.page.url, "https://mail.google.com/mail/u/0/#inbox?compose=new")
+        XCTAssertTrue(observation.controls.isEmpty)
+        XCTAssertTrue(observation.nodes.isEmpty)
+        XCTAssertNil(observation.screenshot)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendDoesNotClaimSessionForNonChromeApp() async {
+        let observation = Self.observation(webSemantics: nil)
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let browser = FakeBrowserBackend(executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        await backend.beginComputerUseSession(appContext: AppContext(
+            name: "Notes",
+            bundleIdentifier: "com.apple.Notes",
+            processIdentifier: nil
+        ))
+
+        XCTAssertEqual(browser.beginSessionCount, 0)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendLazilyClaimsWhenObservationReachesChrome() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://mail.google.com/mail/u/0/#inbox"),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 90, accessibleName: "Compose")],
+            visibleText: ["Compose"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let browser = FakeBrowserBackend(webObservation: webSemantics, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        _ = await backend.captureComputerUseObservation(
+            idRegistry: ComputerUseElementIDRegistry(),
+            previousActionResult: nil
+        )
+
+        XCTAssertEqual(browser.beginSessionCount, 1)
+        XCTAssertEqual(browser.browserAutomationSessionTab?.tabID, 42)
+    }
+
+    func testBrowserNavigationRewriterConvertsAddressBarTypingToNativeNavigate() {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "chrome://newtab"),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 90, accessibleName: "Search")],
+            visibleText: []
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let actions = [
+            ComputerUseAgentAction(action: "focus", elementID: 1, label: "Address and search bar"),
+            ComputerUseAgentAction(action: "type", elementID: 1, label: "Address and search bar", text: "https://mail.google.com"),
+            ComputerUseAgentAction(action: "press_key", elementID: 1, label: "Address and search bar", key: "return")
+        ]
+
+        let rewritten = ComputerUseBrowserNavigationRewriter.rewrite(actions, observation: observation)
+
+        XCTAssertEqual(rewritten, [
+            ComputerUseAgentAction(action: "navigate", label: "Chrome tab", text: "https://mail.google.com")
+        ])
+    }
+
+    @MainActor
+    func testBrowserAwareBackendRoutesAddressBarNavigationThroughChromeAdapter() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "chrome://newtab"),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 90, accessibleName: "Search")],
+            visibleText: []
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let navigateAction = ComputerUseAgentAction(
+            action: "navigate",
+            label: "Chrome tab",
+            text: "https://mail.google.com"
+        )
+        let browser = FakeBrowserBackend(
+            webObservation: webSemantics,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: navigateAction, succeeded: true, message: "OK")
+            ]
+        )
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+        let oldStyleActions = [
+            ComputerUseAgentAction(action: "set_value", elementID: 1, label: "Address and search bar", text: "https://mail.google.com"),
+            ComputerUseAgentAction(action: "press_key", elementID: 1, label: "Address and search bar", key: "return")
+        ]
+
+        let batch = await backend.executeComputerUseActions(oldStyleActions, observation: observation)
+
+        XCTAssertEqual(browser.executedActions, [[navigateAction]])
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
+        XCTAssertEqual(batch.results.first?.action, navigateAction)
+        XCTAssertEqual(batch.results.first?.succeeded, true)
     }
 
     private static func page(url: String = "https://www.google.com/travel/flights") -> ComputerUseWebPage {
@@ -428,6 +685,50 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         )
     }
 
+    private static func whisperBubbleObservation() -> ComputerUseObservation {
+        let stop = ComputerUseAccessibilityNode(
+            id: 7,
+            parentID: nil,
+            depth: 0,
+            role: "AXButton",
+            label: "Stop",
+            title: "",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:10 y:10 w:24 h:24",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "WhisperBubble",
+            bundleIdentifier: "com.mukul.WhisperBubble",
+            windowTitle: "",
+            focusedElementID: nil,
+            controls: [
+                ComputerUseControlDescriptor(
+                    id: stop.id,
+                    label: stop.label,
+                    role: stop.role,
+                    valuePreview: stop.valuePreview,
+                    frameDescription: stop.frameDescription,
+                    nearbyText: [],
+                    isSettable: stop.isSettable,
+                    actions: stop.actions
+                )
+            ],
+            nodes: [stop],
+            visibleText: ["Taking Action", "Stop"],
+            webSemantics: nil,
+            screenshot: nil,
+            diff: .empty
+        )
+    }
+
     private static func webNode(id: Int, accessibleName: String) -> ComputerUseWebSemanticNode {
         ComputerUseWebSemanticNode(
             id: id,
@@ -466,6 +767,7 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
 private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseActionExecuting {
     let observation: ComputerUseObservation
     let executionResults: [ComputerUseActionExecutionResult]
+    var onCapture: (() -> Void)?
     private(set) var executedActions: [[ComputerUseAgentAction]] = []
 
     init(
@@ -480,7 +782,8 @@ private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseA
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
     ) async -> ComputerUseObservation {
-        observation
+        onCapture?()
+        return observation
     }
 
     func executeComputerUseActions(
@@ -493,20 +796,56 @@ private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseA
 }
 
 @MainActor
-private final class FakeBrowserBackend: BrowserSemanticObserving, BrowserActionExecuting {
+private final class FakeBrowserBackend: BrowserSemanticObserving, BrowserActionExecuting, BrowserAutomationSessionManaging {
     let browserAdapterStatus: ComputerUseBrowserAdapterStatus = .connected
+    let webObservation: ComputerUseWebSemanticObservation?
     let executionResults: [ComputerUseActionExecutionResult]
+    var onPrepareSession: (() -> Void)?
+    private(set) var beginSessionCount = 0
+    private(set) var prepareSessionCount = 0
+    private(set) var endSessionCount = 0
     private(set) var executedActions: [[ComputerUseAgentAction]] = []
+    private(set) var browserAutomationSessionTab: ComputerUseBrowserTabDescriptor?
 
-    init(executionResults: [ComputerUseActionExecutionResult]) {
+    init(
+        webObservation: ComputerUseWebSemanticObservation? = nil,
+        executionResults: [ComputerUseActionExecutionResult]
+    ) {
+        self.webObservation = webObservation
         self.executionResults = executionResults
+    }
+
+    func beginBrowserAutomationSession() async -> ComputerUseBrowserTabDescriptor? {
+        beginSessionCount += 1
+        let tab = ComputerUseBrowserTabDescriptor(
+            tabID: 42,
+            windowID: 7,
+            groupID: 3,
+            url: "https://mail.google.com/mail/u/0/#inbox",
+            title: "Gmail",
+            isActive: true,
+            isOwned: true,
+            ownershipToken: "test"
+        )
+        browserAutomationSessionTab = tab
+        return tab
+    }
+
+    func prepareBrowserAutomationSessionForObservation() async {
+        prepareSessionCount += 1
+        onPrepareSession?()
+    }
+
+    func endBrowserAutomationSession() {
+        endSessionCount += 1
+        browserAutomationSessionTab = nil
     }
 
     func captureBrowserSemanticObservation(
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
     ) async -> ComputerUseWebSemanticObservation? {
-        nil
+        webObservation
     }
 
     func executeBrowserSemanticActions(

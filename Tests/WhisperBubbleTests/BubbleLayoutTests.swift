@@ -49,7 +49,7 @@ final class BubbleLayoutTests: XCTestCase {
     func testComputerUseStatusBubbleUsesLargerHUDSize() {
         let metrics = BubbleLayout.metrics(transcript: "Taking action", mode: .actingApp)
 
-        XCTAssertEqual(metrics.size, CGSize(width: 390, height: 112))
+        XCTAssertEqual(metrics.size, CGSize(width: 420, height: 112))
         XCTAssertEqual(metrics.previewLineLimit, 3)
         XCTAssertEqual(metrics.cornerRadius, 26)
     }

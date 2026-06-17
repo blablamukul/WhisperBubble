@@ -145,7 +145,7 @@ final class BubbleWindowController: BubblePresenting {
     }
 
     private func isInteractive(mode: BubbleMode) -> Bool {
-        mode == .editing || mode == .awaitingApproval
+        mode == .editing || mode == .awaitingApproval || mode.isComputerUseStatusMode
     }
 
     private func positionFrame(for bubbleSize: CGSize) -> CGRect {

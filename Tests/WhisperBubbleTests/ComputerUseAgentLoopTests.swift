@@ -266,6 +266,104 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(provider.requests.first?.observation.webSemantics?.status, .connected)
     }
 
+    func testLoopEventsExposeChromeAdapterWhenDOMBackendIsActionable() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://example.test/search"),
+            activeElementID: nil,
+            nodes: [
+                Self.webNode(id: 42, accessibleName: "Search")
+            ],
+            visibleText: ["Search"]
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: webSemantics),
+            Self.observation()
+        ])
+        let action = ComputerUseAgentAction(action: "focus", elementID: 42, label: "Search")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [action], summary: "", question: "", reason: "Focus search"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Ready", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+        var events: [ComputerUseLoopEvent] = []
+
+        let result = await loop.start(input: Self.input("focus search in Chrome agent bubble")) { event in
+            events.append(event)
+        }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertTrue(events.contains(.planning(turn: 0, adapter: .chromeExtension)))
+        XCTAssertTrue(events.contains(.acting(turn: 0, actions: [action], adapter: .chromeExtension)))
+    }
+
+    func testLoopEventsExposeChromeAdapterWhenConnectedDOMHasNoActionableNodes() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "about:blank"),
+            activeElementID: nil,
+            nodes: [],
+            visibleText: []
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: webSemantics),
+            Self.observation(webSemantics: webSemantics)
+        ])
+        let action = ComputerUseAgentAction(action: "navigate", text: "https://mail.google.com")
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [action], summary: "", question: "", reason: "Open Gmail"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Ready", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+        var events: [ComputerUseLoopEvent] = []
+
+        let result = await loop.start(input: Self.chromeInput("open Gmail agent bubble")) { event in
+            events.append(event)
+        }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertTrue(events.contains(.planning(turn: 0, adapter: .chromeExtension)))
+        XCTAssertTrue(events.contains(.acting(turn: 0, actions: [action], adapter: .chromeExtension)))
+    }
+
+    func testLoopBlocksWhisperBubbleSelfControlBeforeProviderRequest() async {
+        let observer = FakeComputerUseObserver(observations: [Self.whisperBubbleObservation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [
+                ComputerUseAgentAction(action: "click", elementID: 7, label: "Stop")
+            ], summary: "", question: "", reason: "Click stop")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input("continue agent bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .failed)
+        XCTAssertTrue(result.summary.contains("cannot control WhisperBubble"))
+        XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+    }
+
+    func testChromeInitialAppWithMissingDOMFailsAdapterUnavailableBeforeSelfControl() async {
+        let observer = FakeComputerUseObserver(observations: [Self.whisperBubbleObservation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [
+                ComputerUseAgentAction(action: "click", elementID: 7, label: "Stop")
+            ], summary: "", question: "", reason: "Click stop")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.chromeInput("open Gmail agent bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .failed)
+        XCTAssertTrue(result.summary.contains("Chrome adapter is unavailable"))
+        XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertTrue(executor.executedActions.isEmpty)
+    }
+
     func testAskUserAndFailedProviderDecisionsStopWithoutExecuting() async {
         let askObserver = FakeComputerUseObserver(observations: [Self.observation()])
         let askProvider = FakeComputerUseProvider(decisions: [
@@ -542,6 +640,18 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         )
     }
 
+    private static func chromeInput(_ text: String) -> ComputerUseAgentInput {
+        ComputerUseAgentInput(
+            rawTranscript: text,
+            commandWord: "bubble",
+            appContext: AppContext(
+                name: "Google Chrome",
+                bundleIdentifier: "com.google.Chrome",
+                processIdentifier: nil
+            )
+        )
+    }
+
     private static func providerRequestWithScreenshot(base64Data: String) -> ComputerUseAgentProviderRequest {
         ComputerUseAgentProviderRequest(
             goal: "book a flight to Delhi next Friday agent bubble",
@@ -615,6 +725,51 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         )
     }
 
+    private static func whisperBubbleObservation() -> ComputerUseObservation {
+        let node = ComputerUseAccessibilityNode(
+            id: 7,
+            parentID: nil,
+            depth: 0,
+            role: "AXButton",
+            label: "Stop",
+            title: "",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:10 y:10 w:24 h:24",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "WhisperBubble",
+            bundleIdentifier: "com.mukul.WhisperBubble",
+            windowTitle: "",
+            focusedElementID: nil,
+            controls: [
+                ComputerUseControlDescriptor(
+                    id: node.id,
+                    label: node.label,
+                    role: node.role,
+                    valuePreview: node.valuePreview,
+                    frameDescription: node.frameDescription,
+                    nearbyText: [],
+                    isSettable: node.isSettable,
+                    actions: node.actions
+                )
+            ],
+            nodes: [node],
+            visibleText: ["Taking Action", "Stop"],
+            webSemantics: nil,
+            screenshot: nil,
+            diff: .empty
+        )
+    }
+
     private static func webPage(url: String) -> ComputerUseWebPage {
         ComputerUseWebPage(
             url: url,
@@ -627,6 +782,39 @@ final class ComputerUseAgentLoopTests: XCTestCase {
                 scrollY: 0,
                 deviceScaleFactor: 2
             )
+        )
+    }
+
+    private static func webNode(id: Int, accessibleName: String) -> ComputerUseWebSemanticNode {
+        ComputerUseWebSemanticNode(
+            id: id,
+            stableKey: "input:\(accessibleName)",
+            role: "textbox",
+            tag: "input",
+            type: "search",
+            accessibleName: accessibleName,
+            label: "",
+            placeholder: accessibleName,
+            title: "",
+            alt: "",
+            textPreview: "",
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: false,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body input",
+            iframePath: "",
+            shadowPath: "",
+            nearbyText: [],
+            formContext: [],
+            actions: [.focus, .type, .setValue]
         )
     }
 }

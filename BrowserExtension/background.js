@@ -61,6 +61,13 @@ function clearNativeReconnect() {
 async function handleNativeMessage(message) {
   try {
     switch (message.type) {
+      case "host_ready":
+        return;
+      case "ping":
+        return postToNative({
+          id: message.id,
+          type: "pong"
+        });
       case "list_tabs":
         return postToNative({
           id: message.id,
@@ -90,6 +97,12 @@ async function handleNativeMessage(message) {
           id: message.id,
           type: "tabs",
           tabs: await createOwnedGroup(message.tab_ids || [])
+        });
+      case "activate_tab":
+        return postToNative({
+          id: message.id,
+          type: "tabs",
+          tabs: [await activateTab(message.tab_id)]
         });
       case "observe_tab":
         return postToNative({
@@ -154,6 +167,19 @@ async function createOwnedGroup(tabIds) {
   await ensureOwnedGroup(ids);
   const tabs = await Promise.all(ids.map((tabId) => chrome.tabs.get(tabId)));
   return tabs.map(describeTab);
+}
+
+async function activateTab(tabId) {
+  if (!Number.isInteger(tabId)) {
+    throw new Error("No tab id was provided.");
+  }
+
+  const tab = await chrome.tabs.get(tabId);
+  if (Number.isInteger(tab.windowId)) {
+    await chrome.windows.update(tab.windowId, { focused: true });
+  }
+  const activated = await chrome.tabs.update(tab.id, { active: true });
+  return describeTab(activated || (await chrome.tabs.get(tabId)));
 }
 
 async function ensureOwnedGroup(tabIds) {
@@ -224,7 +250,9 @@ async function executeActions(tabId, actions) {
   const results = [];
 
   for (const action of actions) {
-    const result = await executeActionInFrames(tab.id, frames, action);
+    const result = normalizedAction(action.action || action.type || "") === "navigate"
+      ? await navigateTab(tab.id, action)
+      : await executeActionInFrames(tab.id, frames, action);
     results.push(result);
     if (!result.succeeded) {
       break;
@@ -234,6 +262,24 @@ async function executeActions(tabId, actions) {
   return {
     tab: describeTab(tab),
     results
+  };
+}
+
+async function navigateTab(tabId, action) {
+  const url = navigationURLForAction(action);
+  if (!url) {
+    return {
+      action,
+      succeeded: false,
+      message: "Navigation URL is missing or invalid"
+    };
+  }
+
+  await chrome.tabs.update(tabId, { url });
+  return {
+    action,
+    succeeded: true,
+    message: "OK"
   };
 }
 
@@ -359,4 +405,30 @@ function pageFromTab(tab) {
 
 function ownershipTokenFor(tab) {
   return `whisperbubble:${tab.windowId}:${tab.id}`;
+}
+
+function navigationURLForAction(action) {
+  const raw = String(action.url || action.text || action.value || "").trim();
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, "");
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(compact)
+    ? compact
+    : `https://${compact}`;
+
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return null;
+    }
+    if (!url.hostname) {
+      return null;
+    }
+    return url.href;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function normalizedAction(action) {
+  return String(action).trim().toLowerCase().replace(/[\s-]+/g, "_");
 }

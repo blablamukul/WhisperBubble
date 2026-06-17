@@ -6,6 +6,24 @@ enum ComputerUseSemanticBackend: String, Equatable {
     case screenshotFallback = "screenshot_fallback"
 }
 
+enum ComputerUseAdapterIndicator: String, Equatable {
+    case chromeExtension = "chrome_extension"
+
+    var title: String {
+        switch self {
+        case .chromeExtension:
+            "Chrome"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .chromeExtension:
+            "Using Chrome extension adapter"
+        }
+    }
+}
+
 enum ComputerUseBrowserAdapterStatus: String, Equatable {
     case unavailable
     case connected
@@ -43,6 +61,15 @@ protocol BrowserActionExecuting: AnyObject {
         _ actions: [ComputerUseAgentAction],
         observation: ComputerUseWebSemanticObservation
     ) async -> ComputerUseActionExecutionBatch
+}
+
+@MainActor
+protocol BrowserAutomationSessionManaging: AnyObject {
+    var browserAutomationSessionTab: ComputerUseBrowserTabDescriptor? { get }
+
+    func beginBrowserAutomationSession() async -> ComputerUseBrowserTabDescriptor?
+    func prepareBrowserAutomationSessionForObservation() async
+    func endBrowserAutomationSession()
 }
 
 struct ComputerUseBrowserHostPolicy: Equatable {
@@ -294,12 +321,15 @@ struct ComputerUseWebSemanticObservation: Equatable {
 enum ComputerUseBrowserNativeMessageKind: String, Equatable {
     case hello
     case hostReady = "host_ready"
+    case ping
+    case pong
     case listTabs = "list_tabs"
     case activeTab = "active_tab"
     case tabs
     case createTab = "create_tab"
     case claimTab = "claim_tab"
     case createOwnedGroup = "create_owned_group"
+    case activateTab = "activate_tab"
     case observeTab = "observe_tab"
     case domSnapshot = "dom_snapshot"
     case executeActions = "execute_actions"
@@ -570,8 +600,22 @@ enum BrowserDOMSnapshotNormalizer {
         fullAccess: Bool = false
     ) -> ComputerUseWebSemanticObservation {
         let status = hostPolicy.status(for: snapshot.page.parsedURL, fullAccess: fullAccess)
-        let normalizedNodes = snapshot.nodes.map { node in
-            normalizedNode(node, pageURL: snapshot.page.url, idRegistry: idRegistry, status: status)
+        let identities = snapshot.nodes.map { identity(for: $0, pageURL: snapshot.page.url) }
+        var identityCounts: [String: Int] = [:]
+        identities.forEach { identityCounts[$0.baseFingerprint, default: 0] += 1 }
+
+        var identityOccurrences: [String: Int] = [:]
+        let normalizedNodes = zip(snapshot.nodes, identities).map { node, identity in
+            let occurrence = identityOccurrences[identity.baseFingerprint, default: 0]
+            identityOccurrences[identity.baseFingerprint] = occurrence + 1
+            return normalizedNode(
+                node,
+                idRegistry: idRegistry,
+                status: status,
+                identity: identity,
+                occurrence: occurrence,
+                duplicateCount: identityCounts[identity.baseFingerprint] ?? 0
+            )
         }
 
         return ComputerUseWebSemanticObservation(
@@ -597,22 +641,49 @@ enum BrowserDOMSnapshotNormalizer {
         .first ?? ""
     }
 
-    private static func normalizedNode(
-        _ node: BrowserDOMNodeSnapshot,
-        pageURL: String,
-        idRegistry: ComputerUseElementIDRegistry,
-        status: ComputerUseBrowserAdapterStatus
-    ) -> ComputerUseWebSemanticNode {
+    private struct NodeIdentity {
+        let stableKey: String
+        let framePath: String
+        let baseFingerprint: String
+    }
+
+    private static func identity(
+        for node: BrowserDOMNodeSnapshot,
+        pageURL: String
+    ) -> NodeIdentity {
         let accessibleName = accessibleName(for: node)
         let stableKey = cleanedText(node.stableKey)
             ?? cleanedText(node.domPath)
             ?? "\(node.tag)|\(node.role)|\(accessibleName)"
         let framePath = cleanedText(node.iframePath) ?? ""
-        let fingerprint = "web|\(pageURL)|\(framePath)|\(stableKey)"
+        let baseFingerprint = "web|\(pageURL)|\(framePath)|\(stableKey)"
+
+        return NodeIdentity(
+            stableKey: stableKey,
+            framePath: framePath,
+            baseFingerprint: baseFingerprint
+        )
+    }
+
+    private static func normalizedNode(
+        _ node: BrowserDOMNodeSnapshot,
+        idRegistry: ComputerUseElementIDRegistry,
+        status: ComputerUseBrowserAdapterStatus,
+        identity: NodeIdentity,
+        occurrence: Int,
+        duplicateCount: Int
+    ) -> ComputerUseWebSemanticNode {
+        let accessibleName = accessibleName(for: node)
+        let fingerprint = uniqueFingerprint(
+            for: node,
+            identity: identity,
+            occurrence: occurrence,
+            duplicateCount: duplicateCount
+        )
 
         return ComputerUseWebSemanticNode(
             id: idRegistry.stableID(for: fingerprint),
-            stableKey: stableKey,
+            stableKey: identity.stableKey,
             role: cleanedText(node.role) ?? inferredRole(for: node),
             tag: cleanedText(node.tag)?.lowercased() ?? "",
             type: cleanedText(node.type)?.lowercased() ?? "",
@@ -640,6 +711,23 @@ enum BrowserDOMSnapshotNormalizer {
             formContext: compactStrings(node.formContext),
             actions: affordances(for: node, status: status)
         )
+    }
+
+    private static func uniqueFingerprint(
+        for node: BrowserDOMNodeSnapshot,
+        identity: NodeIdentity,
+        occurrence: Int,
+        duplicateCount: Int
+    ) -> String {
+        guard duplicateCount > 1 else { return identity.baseFingerprint }
+
+        let pathDiscriminator = cleanedText(node.domPath).map { "dom:\($0)" }
+        let shadowDiscriminator = cleanedText(node.shadowPath).map { "shadow:\($0)" }
+        let discriminators = [pathDiscriminator, shadowDiscriminator].compactMap { $0 }
+        guard !discriminators.isEmpty else {
+            return "\(identity.baseFingerprint)|occurrence:\(occurrence)"
+        }
+        return "\(identity.baseFingerprint)|\(discriminators.joined(separator: "|"))"
     }
 
     private static func affordances(
@@ -745,12 +833,144 @@ enum BrowserDOMSnapshotNormalizer {
 
 enum ComputerUseBackendSelector {
     static func preferredBackend(for observation: ComputerUseObservation) -> ComputerUseSemanticBackend {
-        if observation.webSemantics?.isActionable == true {
+        if observation.webSemantics?.status == .connected {
             return .chromeDOM
         }
         if !observation.controls.isEmpty || !observation.nodes.isEmpty {
             return .accessibility
         }
         return .screenshotFallback
+    }
+}
+
+enum ComputerUseBrowserActionRouter {
+    static func usesBrowser(
+        _ action: ComputerUseAgentAction,
+        webTargetIDs: Set<Int>
+    ) -> Bool {
+        if action.normalizedAction == "navigate" {
+            return true
+        }
+        if action.elementID > 0 {
+            return webTargetIDs.contains(action.elementID)
+        }
+        switch action.normalizedAction {
+        case "wait", "observe", "screenshot":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func usesBrowser(
+        _ actions: [ComputerUseAgentAction],
+        webObservation: ComputerUseWebSemanticObservation
+    ) -> Bool {
+        guard webObservation.status == .connected else {
+            return false
+        }
+        if webObservation.nodes.isEmpty {
+            return actions.contains { usesBrowser($0, webTargetIDs: []) }
+        }
+
+        let webTargetIDs = Set(webObservation.nodes.map(\.id))
+        return actions.contains { usesBrowser($0, webTargetIDs: webTargetIDs) }
+    }
+}
+
+enum ComputerUseBrowserNavigationRewriter {
+    static func rewrite(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) -> [ComputerUseAgentAction] {
+        guard ComputerUseBackendSelector.preferredBackend(for: observation) == .chromeDOM else {
+            return actions
+        }
+
+        var rewritten: [ComputerUseAgentAction] = []
+        var index = 0
+        while index < actions.count {
+            if let match = navigationSequence(in: actions, startingAt: index, observation: observation) {
+                rewritten.append(match.action)
+                index = match.nextIndex
+            } else {
+                rewritten.append(actions[index])
+                index += 1
+            }
+        }
+        return rewritten
+    }
+
+    private static func navigationSequence(
+        in actions: [ComputerUseAgentAction],
+        startingAt startIndex: Int,
+        observation: ComputerUseObservation
+    ) -> (action: ComputerUseAgentAction, nextIndex: Int)? {
+        guard startIndex < actions.count else { return nil }
+
+        var index = startIndex
+        if actions[index].normalizedAction == "focus",
+           isAddressBar(actions[index], observation: observation) {
+            index += 1
+        }
+
+        guard index < actions.count,
+              ["type", "set_value"].contains(actions[index].normalizedAction),
+              isAddressBar(actions[index], observation: observation),
+              let url = navigationURL(from: actions[index].primaryText)
+        else {
+            return nil
+        }
+
+        let urlAction = actions[index]
+        let nextIndex = index + 1
+        guard nextIndex < actions.count,
+              actions[nextIndex].normalizedAction == "press_key",
+              actions[nextIndex].key == "return",
+              isAddressBar(actions[nextIndex], observation: observation)
+        else {
+            return nil
+        }
+
+        return (
+            ComputerUseAgentAction(
+                action: "navigate",
+                label: "Chrome tab",
+                text: url.absoluteString,
+                seconds: urlAction.seconds
+            ),
+            nextIndex + 1
+        )
+    }
+
+    private static func isAddressBar(
+        _ action: ComputerUseAgentAction,
+        observation: ComputerUseObservation
+    ) -> Bool {
+        if action.label.localizedCaseInsensitiveContains("address and search bar") {
+            return true
+        }
+        guard action.elementID != 0 else { return false }
+        return observation.controls.contains { control in
+            control.id == action.elementID &&
+                control.label.localizedCaseInsensitiveContains("address and search bar")
+        }
+    }
+
+    private static func navigationURL(from value: String) -> URL? {
+        let compact = value
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        guard !compact.isEmpty else { return nil }
+
+        let raw = compact.contains("://") ? compact : "https://\(compact)"
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              url.host(percentEncoded: false)?.isEmpty == false
+        else {
+            return nil
+        }
+        return url
     }
 }

@@ -11,6 +11,7 @@ enum ComputerUseBrowserBridgeError: LocalizedError {
     case listenerUnavailable
     case nativeHostUnavailable
     case malformedResponse
+    case requestTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ enum ComputerUseBrowserBridgeError: LocalizedError {
             "Chrome native host is not connected."
         case .malformedResponse:
             "Chrome native host returned an invalid response."
+        case .requestTimedOut:
+            "Chrome native host request timed out."
         }
     }
 }
@@ -29,7 +32,7 @@ private struct BrowserBridgeResponse: @unchecked Sendable {
 }
 
 @MainActor
-final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExecuting {
+final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExecuting, BrowserAutomationSessionManaging {
     static let defaultPort: UInt16 = 17654
 
     private let port: UInt16
@@ -39,11 +42,18 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
     private var shouldRunListener = false
     private var listenerRetryTask: Task<Void, Never>?
     private var hostConnection: NWConnection?
+    private var hostHeartbeatTask: Task<Void, Never>?
     private var pendingResponses: [String: CheckedContinuation<BrowserBridgeResponse, Error>] = [:]
     private var targetsByID: [Int: ComputerUseWebSemanticNode] = [:]
+    private var automationSessionTabID: Int?
+    private var automationSessionTab: ComputerUseBrowserTabDescriptor?
 
     var browserAdapterStatus: ComputerUseBrowserAdapterStatus {
         hostConnection == nil ? .unavailable : .connected
+    }
+
+    var browserAutomationSessionTab: ComputerUseBrowserTabDescriptor? {
+        automationSessionTab
     }
 
     init(
@@ -90,10 +100,80 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         listenerRetryTask = nil
         listener?.cancel()
         listener = nil
+        hostHeartbeatTask?.cancel()
+        hostHeartbeatTask = nil
         hostConnection?.cancel()
         hostConnection = nil
         pendingResponses.values.forEach { $0.resume(throwing: ComputerUseBrowserBridgeError.nativeHostUnavailable) }
         pendingResponses.removeAll()
+        targetsByID = [:]
+        automationSessionTabID = nil
+        automationSessionTab = nil
+    }
+
+    func beginBrowserAutomationSession() async -> ComputerUseBrowserTabDescriptor? {
+        guard await waitForHostConnection(timeoutNanoseconds: 2_000_000_000) else {
+            browserBridgeLogger.error("Browser session unavailable: Chrome native host is not connected")
+            return nil
+        }
+
+        do {
+            let activeTab = try await tabDescriptor(
+                for: ComputerUseBrowserNativeMessage(kind: .activeTab, fullAccess: fullAccessProvider())
+            )
+            let claimedTab = try await tabDescriptor(
+                for: ComputerUseBrowserNativeMessage(
+                    kind: .claimTab,
+                    tabID: activeTab.tabID,
+                    fullAccess: fullAccessProvider()
+                )
+            )
+            automationSessionTabID = claimedTab.tabID
+            automationSessionTab = claimedTab
+            return claimedTab
+        } catch {
+            browserBridgeLogger.error("Browser session claim failed: \(error.localizedDescription, privacy: .public)")
+            do {
+                let createdTab = try await tabDescriptor(
+                    for: ComputerUseBrowserNativeMessage(
+                        kind: .createTab,
+                        url: "about:blank",
+                        fullAccess: fullAccessProvider()
+                    )
+                )
+                automationSessionTabID = createdTab.tabID
+                automationSessionTab = createdTab
+                return createdTab
+            } catch {
+                browserBridgeLogger.error("Browser session tab creation failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
+    }
+
+    func prepareBrowserAutomationSessionForObservation() async {
+        guard let tabID = automationSessionTabID,
+              hostConnection != nil
+        else { return }
+
+        do {
+            automationSessionTab = try await tabDescriptor(
+                for: ComputerUseBrowserNativeMessage(
+                    kind: .activateTab,
+                    tabID: tabID,
+                    fullAccess: fullAccessProvider()
+                )
+            )
+        } catch {
+            browserBridgeLogger.error("Browser session activation failed: \(error.localizedDescription, privacy: .public)")
+            automationSessionTabID = nil
+            automationSessionTab = nil
+        }
+    }
+
+    func endBrowserAutomationSession() {
+        automationSessionTabID = nil
+        automationSessionTab = nil
         targetsByID = [:]
     }
 
@@ -152,6 +232,7 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
             let response = try await send(
                 ComputerUseBrowserNativeMessage(
                     kind: .observeTab,
+                    tabID: automationSessionTabID,
                     fullAccess: fullAccessProvider()
                 )
             )
@@ -164,7 +245,7 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
                 hostPolicy: hostPolicyProvider(),
                 fullAccess: fullAccessProvider()
             )
-            targetsByID = Dictionary(uniqueKeysWithValues: observation.nodes.map { ($0.id, $0) })
+            targetsByID = indexedTargets(from: observation.nodes)
             return observation
         } catch {
             browserBridgeLogger.error("Browser observation failed: \(error.localizedDescription, privacy: .public)")
@@ -188,12 +269,16 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
 
         let payloadActions = actions.map { browserPayload(for: $0) }
         do {
-            let response = try await sendRaw([
+            var payload: [String: Any] = [
                 "id": UUID().uuidString,
                 "type": ComputerUseBrowserNativeMessageKind.executeActions.rawValue,
                 "full_access": fullAccessProvider(),
                 "actions": payloadActions
-            ])
+            ]
+            if let automationSessionTabID {
+                payload["tab_id"] = automationSessionTabID
+            }
+            let response = try await sendRaw(payload)
             let resultObject = (response["result"] as? [String: Any]) ?? response
             let resultDictionaries = resultObject["results"] as? [[String: Any]] ?? []
             let results = actions.enumerated().map { index, action in
@@ -218,25 +303,33 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
 
     private func accept(_ connection: NWConnection) {
         hostConnection?.cancel()
+        hostHeartbeatTask?.cancel()
+        hostHeartbeatTask = nil
         hostConnection = connection
+        browserBridgeLogger.notice("Chrome native host connected to app bridge")
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
+                browserBridgeLogger.notice("Chrome native host connection state=\(String(describing: state), privacy: .public)")
                 if case .failed = state {
-                    self?.disconnectHostConnection()
+                    self?.disconnectHostConnection(connection, reason: "connection failed: \(String(describing: state))")
                 } else if case .cancelled = state {
-                    self?.disconnectHostConnection()
+                    self?.disconnectHostConnection(connection, reason: "connection cancelled")
                 }
             }
         }
         connection.start(queue: .main)
         receiveLength(from: connection)
+        startHostHeartbeat()
     }
 
     private func send(_ message: ComputerUseBrowserNativeMessage) async throws -> [String: Any] {
         try await sendRaw(message.dictionaryValue())
     }
 
-    private func sendRaw(_ payload: [String: Any]) async throws -> [String: Any] {
+    private func sendRaw(
+        _ payload: [String: Any],
+        timeoutNanoseconds: UInt64 = 10_000_000_000
+    ) async throws -> [String: Any] {
         guard let connection = hostConnection else {
             throw ComputerUseBrowserBridgeError.nativeHostUnavailable
         }
@@ -245,6 +338,15 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         payload["id"] = id
         let framed = try ComputerUseBrowserNativeMessageFramer.frame(payload)
 
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            await MainActor.run {
+                self?.pendingResponses.removeValue(forKey: id)?
+                    .resume(throwing: ComputerUseBrowserBridgeError.requestTimedOut)
+            }
+        }
+
+        defer { timeoutTask.cancel() }
         let response = try await withCheckedThrowingContinuation { continuation in
             pendingResponses[id] = continuation
             connection.send(content: framed, completion: .contentProcessed { [weak self] error in
@@ -263,7 +365,9 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
             Task { @MainActor in
                 guard let self else { return }
                 if isComplete || error != nil {
-                    self.hostConnection = nil
+                    let reason = error.map { "receive length failed: \($0.localizedDescription)" }
+                        ?? "receive length completed"
+                    self.disconnectHostConnection(connection, reason: reason)
                     return
                 }
                 guard let data, data.count == 4 else {
@@ -286,14 +390,19 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         connection.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] data, _, isComplete, error in
             Task { @MainActor in
                 guard let self else { return }
+                if isComplete || error != nil {
+                    let reason = error.map { "receive body failed: \($0.localizedDescription)" }
+                        ?? "receive body completed"
+                    self.disconnectHostConnection(connection, reason: reason)
+                    return
+                }
                 defer {
-                    if !isComplete && error == nil {
-                        self.receiveLength(from: connection)
-                    }
+                    self.receiveLength(from: connection)
                 }
                 guard let data, data.count == length,
                       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 else {
+                    browserBridgeLogger.error("Chrome native host returned malformed frame length=\(length, privacy: .public)")
                     return
                 }
                 self.handle(object)
@@ -310,23 +419,69 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         continuation.resume(returning: BrowserBridgeResponse(dictionary: message))
     }
 
-    private func disconnectHostConnection() {
+    private func disconnectHostConnection(_ connection: NWConnection? = nil, reason: String) {
+        if let connection {
+            guard connection === hostConnection else { return }
+        }
+        browserBridgeLogger.error("Chrome native host disconnected: \(reason, privacy: .public)")
+        let connectionToCancel = connection ?? hostConnection
+        connectionToCancel?.stateUpdateHandler = nil
+        connectionToCancel?.cancel()
+        hostHeartbeatTask?.cancel()
+        hostHeartbeatTask = nil
         hostConnection = nil
         pendingResponses.values.forEach {
             $0.resume(throwing: ComputerUseBrowserBridgeError.nativeHostUnavailable)
         }
         pendingResponses.removeAll()
         targetsByID = [:]
+        automationSessionTabID = nil
+        automationSessionTab = nil
+    }
+
+    private func waitForHostConnection(timeoutNanoseconds: UInt64) async -> Bool {
+        if hostConnection != nil { return true }
+        browserBridgeLogger.notice("Waiting for Chrome native host before browser automation session")
+
+        let deadline = Date().addingTimeInterval(TimeInterval(timeoutNanoseconds) / 1_000_000_000)
+        while hostConnection == nil && Date() < deadline && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return hostConnection != nil
+    }
+
+    private func startHostHeartbeat() {
+        hostHeartbeatTask?.cancel()
+        hostHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                do {
+                    let response = try await self.sendRaw(
+                        ComputerUseBrowserNativeMessage(kind: .ping).dictionaryValue(),
+                        timeoutNanoseconds: 5_000_000_000
+                    )
+                    guard response["type"] as? String == ComputerUseBrowserNativeMessageKind.pong.rawValue else {
+                        throw ComputerUseBrowserBridgeError.malformedResponse
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.disconnectHostConnection(reason: "heartbeat failed: \(error.localizedDescription)")
+                    return
+                }
+            }
+        }
     }
 
     private func activeTabPage() async throws -> ComputerUseWebPage? {
-        let response = try await send(
-            ComputerUseBrowserNativeMessage(
+        let tab = try await tabDescriptor(
+            for: ComputerUseBrowserNativeMessage(
                 kind: .activeTab,
+                tabID: automationSessionTabID,
                 fullAccess: fullAccessProvider()
             )
         )
-        guard let tab = ComputerUseBrowserTabDescriptor.tabs(from: response).first else {
+        guard !tab.url.isEmpty else {
             return nil
         }
         return ComputerUseWebPage(
@@ -343,6 +498,16 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         )
     }
 
+    private func tabDescriptor(
+        for message: ComputerUseBrowserNativeMessage
+    ) async throws -> ComputerUseBrowserTabDescriptor {
+        let response = try await send(message)
+        guard let tab = ComputerUseBrowserTabDescriptor.tabs(from: response).first else {
+            throw ComputerUseBrowserBridgeError.malformedResponse
+        }
+        return tab
+    }
+
     private func browserPayload(for action: ComputerUseAgentAction) -> [String: Any] {
         var payload = action.dictionaryValue()
         if let node = targetsByID[action.elementID] {
@@ -352,6 +517,24 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
             payload["shadow_path"] = node.shadowPath
         }
         return payload
+    }
+
+    private func indexedTargets(
+        from nodes: [ComputerUseWebSemanticNode]
+    ) -> [Int: ComputerUseWebSemanticNode] {
+        var indexed: [Int: ComputerUseWebSemanticNode] = [:]
+        var duplicateCount = 0
+        for node in nodes {
+            guard indexed[node.id] == nil else {
+                duplicateCount += 1
+                continue
+            }
+            indexed[node.id] = node
+        }
+        if duplicateCount > 0 {
+            browserBridgeLogger.error("Browser observation contained duplicate semantic IDs duplicates=\(duplicateCount, privacy: .public)")
+        }
+        return indexed
     }
 }
 

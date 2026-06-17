@@ -73,6 +73,11 @@ struct BubbleView: View {
                         .padding(.vertical, 2)
                         .background(.primary.opacity(0.08), in: Capsule(style: .continuous))
 
+                    if let adapter = status.adapter {
+                        ChromeAdapterBadge(adapter: adapter)
+                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    }
+
                     Spacer(minLength: 0)
 
                     Text(status.accessText)
@@ -320,6 +325,56 @@ struct BubbleView: View {
 
 }
 
+private struct ChromeAdapterBadge: View {
+    let adapter: ComputerUseAdapterIndicator
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ChromeAdapterMark()
+                .frame(width: 12, height: 12)
+
+            Text(adapter.title)
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(.primary.opacity(0.08), in: Capsule(style: .continuous))
+        .help(adapter.accessibilityLabel)
+        .accessibilityLabel(adapter.accessibilityLabel)
+    }
+}
+
+private struct ChromeAdapterMark: View {
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    AngularGradient(
+                        colors: [
+                            Color(red: 0.91, green: 0.20, blue: 0.16),
+                            Color(red: 0.98, green: 0.75, blue: 0.18),
+                            Color(red: 0.16, green: 0.64, blue: 0.30),
+                            Color(red: 0.18, green: 0.42, blue: 0.91),
+                            Color(red: 0.91, green: 0.20, blue: 0.16)
+                        ],
+                        center: .center
+                    )
+                )
+
+            Circle()
+                .fill(.background)
+                .frame(width: 6, height: 6)
+
+            Circle()
+                .fill(Color(red: 0.18, green: 0.42, blue: 0.91))
+                .frame(width: 4, height: 4)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct BubbleMetrics: Equatable {
     let size: CGSize
     let previewLineLimit: Int
@@ -362,9 +417,9 @@ enum BubbleLayout {
         if mode.isComputerUseStatusMode {
             let horizontalPadding: CGFloat = 16
             return BubbleMetrics(
-                size: CGSize(width: 390, height: 112),
+                size: CGSize(width: 420, height: 112),
                 previewLineLimit: 3,
-                subtitleMaxWidth: 390 - horizontalPadding * 2 - 28 - 12,
+                subtitleMaxWidth: 420 - horizontalPadding * 2 - 28 - 12,
                 horizontalPadding: horizontalPadding,
                 verticalPadding: 13,
                 cornerRadius: 26
@@ -431,17 +486,6 @@ enum BubbleLayout {
             CGSize(width: 252, height: 102)
         default:
             CGSize(width: 252, height: 124)
-        }
-    }
-}
-
-private extension BubbleMode {
-    var isComputerUseStatusMode: Bool {
-        switch self {
-        case .observingApp, .planningApp, .actingApp, .controllingApp:
-            return true
-        default:
-            return false
         }
     }
 }

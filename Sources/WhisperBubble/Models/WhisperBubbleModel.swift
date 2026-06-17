@@ -92,6 +92,17 @@ enum BubbleMode: Equatable {
     }
 }
 
+extension BubbleMode {
+    var isComputerUseStatusMode: Bool {
+        switch self {
+        case .observingApp, .planningApp, .actingApp, .controllingApp:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 enum HealthState: Equatable {
     case checking(String)
     case ready(String)
@@ -158,6 +169,7 @@ struct ComputerUseStatus: Equatable {
     let appName: String
     let goalSummary: String
     let isFullAccess: Bool
+    let adapter: ComputerUseAdapterIndicator?
 
     var turnText: String {
         "Step \(min(turn + 1, maxTurns)) of \(maxTurns)"
@@ -587,6 +599,7 @@ final class WhisperBubbleModel: ObservableObject {
         completionTask = nil
         activeComputerUseTask?.cancel()
         activeComputerUseTask = nil
+        finishComputerUseBrowserSession()
         previewRevealTask?.cancel()
         previewRevealTask = nil
         editableTranscript = ""
@@ -786,7 +799,7 @@ final class WhisperBubbleModel: ObservableObject {
                 }
 
                 commandLogger.notice("Computer-use agent starting transcriptChars=\(command.text.count, privacy: .public)")
-                let goalState = ComputerUseGoalState(rawTranscript: command.text)
+                let goalState = await computerUseGoalState(for: command.text)
                 let loopConfiguration = ComputerUseLoopConfiguration.agentRun(
                     fullAccess: llmSettings.computerUseFullAccess
                 )
@@ -797,8 +810,10 @@ final class WhisperBubbleModel: ObservableObject {
                     detail: "Starting with \(pendingAppContext?.name ?? "active app")",
                     appName: pendingAppContext?.name ?? "Active app",
                     goalSummary: goalState.summaryLine,
-                    isFullAccess: llmSettings.computerUseFullAccess
+                    isFullAccess: llmSettings.computerUseFullAccess,
+                    adapter: nil
                 )
+                await computerUseBackend.beginComputerUseSession(appContext: pendingAppContext)
                 activeComputerUseTask = completionTask
                 let loop = ComputerUseAgentLoop(
                     provider: GenericJSONComputerUseAgentProvider(settings: llmSettings, codexConfig: config),
@@ -893,6 +908,30 @@ final class WhisperBubbleModel: ObservableObject {
                 self?.activeComputerUseTask = nil
                 self?.completionTask = nil
             }
+        }
+    }
+
+    private func computerUseGoalState(for transcript: String) async -> ComputerUseGoalState {
+        let fallback = ComputerUseGoalState(rawTranscript: transcript)
+        do {
+            let extracted = try await LLMService(settings: llmSettings, codexConfig: config)
+                .extractComputerUseGoalState(
+                    ComputerUseGoalExtractionRequest(
+                        rawTranscript: transcript,
+                        commandWord: commandWord,
+                        appName: pendingAppContext?.name,
+                        bundleIdentifier: pendingAppContext?.bundleIdentifier
+                    )
+                )
+            commandLogger.notice(
+                "Computer-use goal extracted task=\(extracted.taskType, privacy: .public) constraints=\(extracted.constraints.count, privacy: .public)"
+            )
+            return extracted.constraints.isEmpty ? fallback : extracted
+        } catch {
+            commandLogger.error(
+                "Computer-use goal extraction failed, using local fallback: \(error.localizedDescription, privacy: .public)"
+            )
+            return fallback
         }
     }
 
@@ -1008,7 +1047,12 @@ final class WhisperBubbleModel: ObservableObject {
             self.pendingBrowserHostApproval = nil
             approvalRequest = nil
             mode = .controllingApp
-            updateComputerUseStatus(stage: .resuming, turn: nil, detail: "Reading \(approval.host)")
+            updateComputerUseStatus(
+                stage: .resuming,
+                turn: nil,
+                detail: "Reading \(approval.host)",
+                adapter: .chromeExtension
+            )
             Task {
                 let result = await loop.resumeAfterBrowserHostApproval(
                     approval,
@@ -1029,7 +1073,12 @@ final class WhisperBubbleModel: ObservableObject {
         self.pendingComputerUseApproval = nil
         approvalRequest = nil
         mode = .controllingApp
-        updateComputerUseStatus(stage: .resuming, turn: nil, detail: "Returning to \(pendingAppContext?.name ?? "the app")")
+        updateComputerUseStatus(
+            stage: .resuming,
+            turn: nil,
+            detail: "Returning to \(pendingAppContext?.name ?? "the app")",
+            adapter: computerUseStatus?.adapter
+        )
         let task = Task { [weak self] in
             guard let self else { return }
             await restorePendingTargetForComputerUseApproval(approval)
@@ -1052,6 +1101,7 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     func cancelPendingApproval() {
+        finishComputerUseBrowserSession()
         pendingComputerUseApproval = nil
         if let pendingBrowserHostApproval {
             ComputerUseBrowserHostPolicyStore.block(pendingBrowserHostApproval.approval.host)
@@ -1065,6 +1115,7 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     func stopComputerUse() {
+        finishComputerUseBrowserSession()
         activeComputerUseTask?.cancel()
         activeComputerUseTask = nil
         completionTask?.cancel()
@@ -1354,23 +1405,23 @@ final class WhisperBubbleModel: ObservableObject {
 
     private func applyComputerUseLoopEvent(_ event: ComputerUseLoopEvent) {
         switch event {
-        case .observing(let turn):
+        case .observing(let turn, let adapter):
             mode = .observingApp
             let detail = "Reading \(pendingAppContext?.name ?? "active app")"
-            updateComputerUseStatus(stage: .observing, turn: turn, detail: detail)
+            updateComputerUseStatus(stage: .observing, turn: turn, detail: detail, adapter: adapter)
             setTranscript(detail, animated: false)
-        case .planning(let turn):
+        case .planning(let turn, let adapter):
             mode = .planningApp
             let detail = "Choosing the next step"
-            updateComputerUseStatus(stage: .planning, turn: turn, detail: detail)
+            updateComputerUseStatus(stage: .planning, turn: turn, detail: detail, adapter: adapter)
             setTranscript(detail, animated: false)
-        case .acting(_, let actions):
+        case .acting(_, let actions, let adapter):
             mode = .actingApp
             let detail = actions.map(\.previewLine).joined(separator: "\n")
-            updateComputerUseStatus(stage: .acting, turn: nil, detail: detail)
+            updateComputerUseStatus(stage: .acting, turn: nil, detail: detail, adapter: adapter)
             setTranscript(detail, animated: true)
-        case .awaitingApproval(let turn, let preview):
-            updateComputerUseStatus(stage: .awaitingApproval, turn: turn, detail: preview)
+        case .awaitingApproval(let turn, let preview, let adapter):
+            updateComputerUseStatus(stage: .awaitingApproval, turn: turn, detail: preview, adapter: adapter)
             setTranscript(preview, animated: true)
             mode = .awaitingApproval
         }
@@ -1379,7 +1430,8 @@ final class WhisperBubbleModel: ObservableObject {
     private func updateComputerUseStatus(
         stage: ComputerUseStatus.Stage,
         turn: Int?,
-        detail: String
+        detail: String,
+        adapter: ComputerUseAdapterIndicator?
     ) {
         let current = computerUseStatus
         computerUseStatus = ComputerUseStatus(
@@ -1389,7 +1441,8 @@ final class WhisperBubbleModel: ObservableObject {
             detail: detail,
             appName: pendingAppContext?.name ?? current?.appName ?? "Active app",
             goalSummary: current?.goalSummary ?? "",
-            isFullAccess: llmSettings.computerUseFullAccess
+            isFullAccess: llmSettings.computerUseFullAccess,
+            adapter: adapter
         )
     }
 
@@ -1400,12 +1453,14 @@ final class WhisperBubbleModel: ObservableObject {
     ) -> Bool {
         switch result.outcome {
         case .done:
+            finishComputerUseBrowserSession()
             setTranscript(result.summary, animated: true)
             mode = .controlledApp
             computerUseStatus = nil
             return true
         case .approvalRequired:
             guard let approval = result.approval else {
+                finishComputerUseBrowserSession()
                 fail("Approval was required, but no action was available.")
                 return false
             }
@@ -1428,6 +1483,7 @@ final class WhisperBubbleModel: ObservableObject {
             return false
         case .browserHostApprovalRequired:
             guard let approval = result.browserHostApproval else {
+                finishComputerUseBrowserSession()
                 fail("Website approval was required, but no host was available.")
                 return false
             }
@@ -1449,18 +1505,22 @@ final class WhisperBubbleModel: ObservableObject {
             realtimeClient = nil
             return false
         case .askUser:
+            finishComputerUseBrowserSession()
             computerUseStatus = nil
             blockComputerUse(result.question ?? result.summary)
             return false
         case .failed:
+            finishComputerUseBrowserSession()
             computerUseStatus = nil
             fail(result.failureReason ?? result.summary)
             return false
         case .blocked, .maxTurnsReached:
+            finishComputerUseBrowserSession()
             computerUseStatus = nil
             blockComputerUse(result.failureReason ?? result.summary)
             return false
         case .cancelled:
+            finishComputerUseBrowserSession()
             computerUseStatus = nil
             mode = .cancelled
             scheduleClose()
@@ -1469,6 +1529,7 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     private func blockComputerUse(_ message: String) {
+        finishComputerUseBrowserSession()
         audioCapture.stop()
         realtimeClient?.disconnect()
         realtimeClient = nil
@@ -1480,6 +1541,10 @@ final class WhisperBubbleModel: ObservableObject {
         setTranscript(message, animated: true)
         mode = .blocked(message)
         scheduleClose(after: 3.2)
+    }
+
+    private func finishComputerUseBrowserSession() {
+        computerUseBackend.endComputerUseSession()
     }
 
     private func executePreparedComputerUse(

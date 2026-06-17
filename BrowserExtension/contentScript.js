@@ -15,6 +15,8 @@ const INTERACTIVE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])"
 ].join(",");
 
+const MAX_SNAPSHOT_NODES = 240;
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "collect_dom_snapshot") {
     sendResponse(collectDOMSnapshot());
@@ -37,9 +39,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 function collectDOMSnapshot() {
-  const nodes = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR))
-    .filter(isVisible)
-    .slice(0, 240)
+  const nodes = prioritizedSnapshotElements(
+    Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).filter(isVisible)
+  )
+    .slice(0, MAX_SNAPSHOT_NODES)
     .map(snapshotNode);
 
   return {
@@ -58,6 +61,47 @@ function collectDOMSnapshot() {
     nodes,
     visible_text: visibleTextSnippets(nodes)
   };
+}
+
+function prioritizedSnapshotElements(elements) {
+  return elements
+    .map((element, index) => ({
+      element,
+      index,
+      priority: snapshotPriority(element)
+    }))
+    .sort((left, right) => {
+      if (right.priority !== left.priority) {
+        return right.priority - left.priority;
+      }
+      return left.index - right.index;
+    })
+    .map((entry) => entry.element);
+}
+
+function snapshotPriority(element) {
+  const rect = element.getBoundingClientRect();
+  let priority = 0;
+
+  if (isInViewport(rect)) priority += 1000;
+  if (document.activeElement === element) priority += 900;
+  if (isEditableElement(element)) priority += 700;
+  if (closestElement(element, isDialogElement)) priority += 600;
+  if (hasUsefulName(element)) priority += 120;
+  if (["button", "link"].includes(roleFor(element))) priority += 40;
+
+  return priority;
+}
+
+function isInViewport(rect) {
+  const left = rect.left ?? rect.x ?? 0;
+  const top = rect.top ?? rect.y ?? 0;
+  const right = rect.right ?? left + (rect.width || 0);
+  const bottom = rect.bottom ?? top + (rect.height || 0);
+  return bottom >= 0 &&
+    right >= 0 &&
+    top <= window.innerHeight &&
+    left <= window.innerWidth;
 }
 
 async function executeDOMActions(actions) {
@@ -185,8 +229,52 @@ function setTextLikeValue(action, element, text, replace) {
     return verified(action, element.value.includes(text), "OK");
   }
 
+  if (replace) {
+    replaceTextContent(element, text);
+    dispatchTextInputEvents(element, text, "insertReplacementText");
+    return verified(action, textPreview(element) === text, "OK");
+  }
+
   document.execCommand("insertText", false, text);
-  return verified(action, true, "OK");
+  dispatchTextInputEvents(element, text, "insertText");
+  return verified(action, textPreview(element).includes(text), "OK");
+}
+
+function replaceTextContent(element, text) {
+  const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
+  const range = typeof document.createRange === "function" ? document.createRange() : null;
+
+  if (selection && range) {
+    range.selectNodeContents(element);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (text) {
+      document.execCommand("insertText", false, text);
+    } else {
+      document.execCommand("delete", false, null);
+    }
+    selection.removeAllRanges();
+  } else {
+    setElementText(element, text);
+  }
+
+  if (textPreview(element) !== text) {
+    setElementText(element, text);
+  }
+}
+
+function setElementText(element, text) {
+  element.textContent = text;
+  element.innerText = text;
+}
+
+function dispatchTextInputEvents(element, text, inputType) {
+  element.dispatchEvent(new InputEvent("input", {
+    bubbles: true,
+    inputType,
+    data: text
+  }));
+  element.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 function selectValue(action, element, value) {
@@ -243,6 +331,51 @@ function isVisible(element) {
     style.visibility !== "hidden" &&
     style.display !== "none" &&
     style.pointerEvents !== "none";
+}
+
+function isEditableElement(element) {
+  const role = roleFor(element);
+  const tag = element.tagName.toLowerCase();
+  return role === "textbox" ||
+    role === "searchbox" ||
+    role === "combobox" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    element.getAttribute("contenteditable") === "true";
+}
+
+function isDialogElement(element) {
+  const tag = element.tagName.toLowerCase();
+  return roleFor(element) === "dialog" ||
+    tag === "dialog" ||
+    element.getAttribute("aria-modal") === "true";
+}
+
+function hasUsefulName(element) {
+  return Boolean(
+    element.getAttribute("aria-label") ||
+    element.getAttribute("title") ||
+    element.getAttribute("placeholder") ||
+    element.id ||
+    element.name ||
+    labelFor(element) ||
+    textPreview(element)
+  );
+}
+
+function roleFor(element) {
+  return element.getAttribute("role") || inferredRole(element);
+}
+
+function closestElement(element, predicate) {
+  let current = element;
+  while (current && current.nodeType === Node.ELEMENT_NODE) {
+    if (predicate(current)) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
 }
 
 function inferredRole(element) {
