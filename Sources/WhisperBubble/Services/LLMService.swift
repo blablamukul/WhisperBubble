@@ -1129,6 +1129,7 @@ For press_key, key must be return, tab, escape, space, delete, up, down, left, o
 For scroll, use direction up/down/left/right or dx/dy.
 Use coordinates from the screenshot when the accessibility tree does not expose the visible target. When using coordinates, choose conservative single clicks and use the next observation to verify that the intended state changed.
 If previous_action_result says an action succeeded but goal_state still shows a missing or mismatched constraint, recover by correcting the mismatch instead of repeating the same click.
+If previous_action_result reports a Chrome DOM target was not found after a recent successful action, treat it as a possible page transition: observe or wait before retrying a stale element or failing.
 Use screenshot or observe when you need another observation before acting.
 Keep each turn small. Do one to three actions, then let WhisperBubble observe again.
 Do not submit, send, delete, pay, purchase, book, confirm, approve, upload, share data, or enter credentials unless the user has already approved that high-risk step. If the next needed step is high-risk, still return the action so the app can pause for approval before execution.

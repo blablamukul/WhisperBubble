@@ -1,5 +1,17 @@
 const HOST_NAME = "com.mukul.whisperbubble.chrome_host";
 const OWNED_GROUP_TITLE = "WhisperBubble";
+const TAB_STABILIZATION = {
+  navigate: { minimumMs: 650, quietMs: 180, timeoutMs: 6000 },
+  click: { minimumMs: 180, quietMs: 120, timeoutMs: 1500 },
+  double_click: { minimumMs: 180, quietMs: 120, timeoutMs: 1500 },
+  press_key: { minimumMs: 180, quietMs: 120, timeoutMs: 1500 },
+  select: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 },
+  set_value: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 },
+  type: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 },
+  check: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 },
+  uncheck: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 },
+  toggle: { minimumMs: 120, quietMs: 100, timeoutMs: 1000 }
+};
 
 let nativePort = null;
 let reconnectTimer = null;
@@ -246,7 +258,7 @@ async function observeTab(tabId) {
 
 async function executeActions(tabId, actions) {
   const tab = await activeOrRequestedTab(tabId);
-  const frames = await framesForTab(tab.id);
+  let frames = await framesForTab(tab.id);
   const results = [];
 
   for (const action of actions) {
@@ -254,13 +266,18 @@ async function executeActions(tabId, actions) {
       ? await navigateTab(tab.id, action)
       : await executeActionInFrames(tab.id, frames, action);
     results.push(result);
+    if (result.succeeded) {
+      await waitForTabStabilization(tab.id, action);
+      frames = await framesForTab(tab.id);
+    }
     if (!result.succeeded) {
       break;
     }
   }
 
+  const finalTab = await chrome.tabs.get(tab.id).catch(() => tab);
   return {
-    tab: describeTab(tab),
+    tab: describeTab(finalTab),
     results
   };
 }
@@ -431,4 +448,50 @@ function navigationURLForAction(action) {
 
 function normalizedAction(action) {
   return String(action).trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+async function waitForTabStabilization(tabId, action) {
+  const actionName = normalizedAction(action.action || action.type || "");
+  const config = TAB_STABILIZATION[actionName];
+  if (!config) {
+    return;
+  }
+
+  const startedAt = Date.now();
+  let lastChangeAt = startedAt;
+  let lastSignature = await tabSignature(tabId);
+
+  while (Date.now() - startedAt < config.timeoutMs) {
+    await delay(80);
+
+    const now = Date.now();
+    const signature = await tabSignature(tabId);
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      lastChangeAt = now;
+    }
+
+    const elapsed = now - startedAt;
+    const quietElapsed = now - lastChangeAt;
+    if (elapsed >= config.minimumMs && quietElapsed >= config.quietMs && !signature.endsWith("|loading")) {
+      return;
+    }
+  }
+}
+
+async function tabSignature(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return [
+      tab.url || "",
+      tab.title || "",
+      tab.status || ""
+    ].join("|");
+  } catch (_error) {
+    return "missing||complete";
+  }
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

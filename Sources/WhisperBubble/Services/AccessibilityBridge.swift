@@ -1256,13 +1256,19 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         let currentIsInWebArea = isInWebArea || elementRole == "AXWebArea"
         let currentIsInToolbar = isInToolbar || elementRole == kAXToolbarRole as String
 
-        if controls.count < controlLimit, isComputerUseControl(element), let role = elementRole {
+        var isSettable = DarwinBoolean(false)
+        _ = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
+        if isComputerUseControl(element),
+           let role = elementRole,
+           controls.count < controlLimit || isPriorityComputerUseControl(
+            role: role,
+            isSettable: isSettable.boolValue,
+            actions: actionNames(of: element)
+           ) {
             let candidateID = controls.count + 1
             let valuePreview = stringAttribute(kAXValueAttribute, of: element)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .nilIfEmpty
-            var isSettable = DarwinBoolean(false)
-            _ = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
             let candidateLabel = label(for: element).nilIfEmpty
                 ?? valuePreview
                 ?? role
@@ -1398,7 +1404,12 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             )
         )
 
-        if controls.count < controlLimit, isComputerUseControl(element) {
+        if isComputerUseControl(element),
+           controls.count < controlLimit || isPriorityComputerUseControl(
+            role: elementRole,
+            isSettable: isSettable.boolValue,
+            actions: actions
+           ) {
             controls.append(
                 AccessibleComputerUseCandidate(
                     id: nodeID,
@@ -1649,6 +1660,29 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         return isSettable.boolValue
             && !lowercasedRole.contains("window")
             && !lowercasedRole.contains("group")
+    }
+
+    private func isPriorityComputerUseControl(
+        role: String,
+        isSettable: Bool,
+        actions: [String]
+    ) -> Bool {
+        if actions.contains(kAXPressAction as String) {
+            return false
+        }
+
+        let lowercasedRole = role.lowercased()
+        guard isSettable,
+              !lowercasedRole.contains("window"),
+              !lowercasedRole.contains("group")
+        else {
+            return false
+        }
+
+        return lowercasedRole.contains("text")
+            || lowercasedRole.contains("field")
+            || lowercasedRole.contains("search")
+            || lowercasedRole.contains("combo")
     }
 
     private var computerUseControlRoles: Set<String> {

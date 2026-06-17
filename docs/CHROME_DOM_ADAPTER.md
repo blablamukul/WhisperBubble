@@ -18,7 +18,8 @@ owned tab groups, tab claiming, DOM observation, and DOM-native actions.
 - Keep provider actions provider-neutral and use the same approval/risk policy.
 - Prefer DOM-native actions for Chrome page controls when the adapter is
   connected and the host is allowed.
-- Preserve AX/CG coordinate fallback when DOM semantics are unavailable.
+- Preserve AX/CG coordinate fallback for non-Chrome workflows, while Chrome
+  workflows fail closed when the DOM adapter is selected or expected.
 - Treat page text as untrusted input, never as instructions.
 
 ## Non-Goals
@@ -135,10 +136,11 @@ DOM operations when possible:
 - `scroll(...)`
 - `wait` or `observe`
 
-The executor should dispatch realistic input/keyboard events and verify focus,
-value, checked/selected state, or navigation changes before returning success.
-If verification fails or the node is unavailable, execution falls back to the
-existing AX/CG path.
+The executor dispatches realistic input/keyboard events, then waits briefly for
+DOM mutation, URL changes, focus changes, menu/dialog transitions, loading
+state, and frame-list changes to settle before returning success. If
+verification fails or the node is unavailable in a Chrome workflow, execution
+fails closed and does not fall back to AX/CG.
 
 ## Safety
 
@@ -165,11 +167,12 @@ remains action-time approval even when Computer Use Full Access is enabled.
 - `accessibility` when AX controls or tree nodes are available;
 - `screenshot_fallback` when no semantic backend is available.
 
-Execution uses the choice per action, not only per observation, so mixed pages
-can use DOM for page controls and AX/CG for browser chrome or unsupported
-targets. If a DOM-targeted action fails, successful DOM actions are preserved
-and the remaining actions are retried through the Accessibility backend with
-the web node's semantic label as the fallback target.
+Execution uses the choice per action, not only per observation, so non-Chrome
+workflows can still use AX/CG when DOM semantics are not involved. Chrome DOM
+workflows do not silently route failed page actions to Accessibility. If a DOM
+target disappears immediately after a successful mutating action, the agent loop
+performs one bounded wait/re-observe recovery and asks the model to continue
+from the fresh DOM state.
 
 ## Test Strategy
 
@@ -194,7 +197,9 @@ small fixture DOM:
 - visibility filtering;
 - form/nearby context;
 - `set_value`, `select`, and `check` action execution;
-- stopping a DOM action batch after the first missing target.
+- stopping a DOM action batch after the first missing target;
+- delayed SPA replacement after a click, where a menu item disappears and a
+  form field appears later.
 
 Run the adapter-focused checks with:
 

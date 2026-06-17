@@ -518,6 +518,72 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserAwareBackendRestoresInitialNonChromeAppBeforeObservation() async {
+        let observation = Self.nativeObservation()
+        var order: [String] = []
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        accessibility.onActivate = { activation in
+            order.append(activation)
+        }
+        accessibility.onCapture = {
+            order.append("capture")
+        }
+        let browser = FakeBrowserBackend(executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        await backend.beginComputerUseSession(appContext: AppContext(
+            name: "Gemini",
+            bundleIdentifier: "com.google.GeminiMacOS",
+            processIdentifier: 1234
+        ))
+        _ = await backend.captureComputerUseObservation(
+            idRegistry: ComputerUseElementIDRegistry(),
+            previousActionResult: nil
+        )
+
+        XCTAssertEqual(order, ["activate_pid:1234", "capture"])
+        XCTAssertEqual(browser.beginSessionCount, 0)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendRestoresInitialNonChromeAppBeforeAccessibilityExecution() async {
+        let observation = Self.nativeObservation()
+        let action = ComputerUseAgentAction(action: "click", elementID: 1, label: "New chat")
+        var order: [String] = []
+        let accessibility = FakeAccessibilityBackend(
+            observation: observation,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: action, succeeded: true, message: "OK")
+            ]
+        )
+        accessibility.onActivate = { activation in
+            order.append(activation)
+        }
+        accessibility.onExecute = {
+            order.append("execute")
+        }
+        let browser = FakeBrowserBackend(executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        await backend.beginComputerUseSession(appContext: AppContext(
+            name: "Gemini",
+            bundleIdentifier: "com.google.GeminiMacOS",
+            processIdentifier: nil
+        ))
+        let batch = await backend.executeComputerUseActions([action], observation: observation)
+
+        XCTAssertEqual(order, ["activate_bundle:com.google.GeminiMacOS", "execute"])
+        XCTAssertEqual(batch.results.first?.succeeded, true)
+        XCTAssertEqual(browser.executedActions, [])
+    }
+
+    @MainActor
     func testBrowserAwareBackendLazilyClaimsWhenObservationReachesChrome() async {
         let webSemantics = ComputerUseWebSemanticObservation(
             status: .connected,
@@ -685,6 +751,51 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         )
     }
 
+    private static func nativeObservation() -> ComputerUseObservation {
+        let node = ComputerUseAccessibilityNode(
+            id: 1,
+            parentID: nil,
+            depth: 0,
+            role: "AXButton",
+            label: "New chat",
+            title: "New chat",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:1 y:2 w:100 h:30",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "Gemini",
+            bundleIdentifier: "com.google.GeminiMacOS",
+            windowTitle: "Gemini",
+            focusedElementID: nil,
+            controls: [
+                ComputerUseControlDescriptor(
+                    id: node.id,
+                    label: node.label,
+                    role: node.role,
+                    valuePreview: node.valuePreview,
+                    frameDescription: node.frameDescription,
+                    nearbyText: [],
+                    isSettable: node.isSettable,
+                    actions: node.actions
+                )
+            ],
+            nodes: [node],
+            visibleText: ["New chat"],
+            webSemantics: nil,
+            screenshot: nil,
+            diff: .empty
+        )
+    }
+
     private static func whisperBubbleObservation() -> ComputerUseObservation {
         let stop = ComputerUseAccessibilityNode(
             id: 7,
@@ -764,10 +875,12 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
 }
 
 @MainActor
-private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseActionExecuting {
+private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseActionExecuting, ComputerUseApplicationActivating {
     let observation: ComputerUseObservation
     let executionResults: [ComputerUseActionExecutionResult]
     var onCapture: (() -> Void)?
+    var onExecute: (() -> Void)?
+    var onActivate: ((String) -> Void)?
     private(set) var executedActions: [[ComputerUseAgentAction]] = []
 
     init(
@@ -790,8 +903,17 @@ private final class FakeAccessibilityBackend: ComputerUseObserving, ComputerUseA
         _ actions: [ComputerUseAgentAction],
         observation: ComputerUseObservation
     ) async -> ComputerUseActionExecutionBatch {
+        onExecute?()
         executedActions.append(actions)
         return ComputerUseActionExecutionBatch(results: executionResults)
+    }
+
+    func activateApplication(processIdentifier: pid_t) {
+        onActivate?("activate_pid:\(processIdentifier)")
+    }
+
+    func activateApplication(bundleIdentifier: String) {
+        onActivate?("activate_bundle:\(bundleIdentifier)")
     }
 }
 

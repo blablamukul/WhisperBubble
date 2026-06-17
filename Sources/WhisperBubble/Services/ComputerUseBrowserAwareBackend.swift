@@ -1,9 +1,18 @@
 import Foundation
 
 @MainActor
+protocol ComputerUseApplicationActivating: AnyObject {
+    func activateApplication(processIdentifier: pid_t)
+    func activateApplication(bundleIdentifier: String)
+}
+
+extension AccessibilityBridge: ComputerUseApplicationActivating {}
+
+@MainActor
 final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseActionExecuting {
     private let accessibilityBackend: any ComputerUseObserving & ComputerUseActionExecuting
     private let browserBackend: any BrowserSemanticObserving & BrowserActionExecuting
+    private var targetAppContext: AppContext?
 
     init(
         accessibilityBackend: any ComputerUseObserving & ComputerUseActionExecuting,
@@ -14,6 +23,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
     }
 
     func beginComputerUseSession(appContext: AppContext?) async {
+        targetAppContext = appContext
         guard isChrome(appContext?.bundleIdentifier),
               let sessionManager = browserBackend as? BrowserAutomationSessionManaging
         else { return }
@@ -23,6 +33,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
 
     func endComputerUseSession() {
         (browserBackend as? BrowserAutomationSessionManaging)?.endBrowserAutomationSession()
+        targetAppContext = nil
     }
 
     func captureComputerUseObservation(
@@ -30,8 +41,11 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         previousActionResult: ComputerUseActionExecutionBatch?
     ) async -> ComputerUseObservation {
         let sessionManager = browserBackend as? BrowserAutomationSessionManaging
-        if let sessionManager {
+        if let sessionManager,
+           sessionManager.browserAutomationSessionTab != nil {
             await sessionManager.prepareBrowserAutomationSessionForObservation()
+        } else {
+            await restoreTargetApplicationIfNeeded()
         }
 
         let accessibilityObservation = await accessibilityBackend.captureComputerUseObservation(
@@ -83,6 +97,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                     )
                 })
             }
+            await restoreTargetApplicationIfNeeded()
             return await accessibilityBackend.executeComputerUseActions(actions, observation: observation)
         }
 
@@ -116,6 +131,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                     })
                     break
                 }
+                await restoreTargetApplicationIfNeeded()
                 let batch = await accessibilityBackend.executeComputerUseActions(
                     group.actions,
                     observation: observation
@@ -128,6 +144,29 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         }
 
         return ComputerUseActionExecutionBatch(results: results)
+    }
+
+    private func restoreTargetApplicationIfNeeded() async {
+        guard let targetAppContext,
+              !isChrome(targetAppContext.bundleIdentifier),
+              !isWhisperBubble(targetAppContext.bundleIdentifier),
+              let activator = accessibilityBackend as? ComputerUseApplicationActivating
+        else {
+            return
+        }
+
+        if let processIdentifier = targetAppContext.processIdentifier {
+            activator.activateApplication(processIdentifier: processIdentifier)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            return
+        }
+
+        if let bundleIdentifier = targetAppContext.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleIdentifier.isEmpty {
+            activator.activateApplication(bundleIdentifier: bundleIdentifier)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+        }
     }
 
     private func grouped(
@@ -197,5 +236,13 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         return bundleIdentifier == "com.google.Chrome"
             || bundleIdentifier == "com.google.Chrome.canary"
             || bundleIdentifier.contains("Chromium")
+    }
+
+    private func isWhisperBubble(_ bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        if bundleIdentifier == "com.mukul.WhisperBubble" {
+            return true
+        }
+        return Bundle.main.bundleIdentifier.map { $0 == bundleIdentifier } ?? false
     }
 }

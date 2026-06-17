@@ -16,6 +16,19 @@ const INTERACTIVE_SELECTOR = [
 ].join(",");
 
 const MAX_SNAPSHOT_NODES = 240;
+const ACTION_STABILIZATION = {
+  click: { minimumMs: 360, quietMs: 120, timeoutMs: 1600, loadingGraceMs: 900 },
+  double_click: { minimumMs: 360, quietMs: 120, timeoutMs: 1600, loadingGraceMs: 900 },
+  toggle: { minimumMs: 300, quietMs: 120, timeoutMs: 1400, loadingGraceMs: 800 },
+  check: { minimumMs: 240, quietMs: 100, timeoutMs: 1000, loadingGraceMs: 600 },
+  uncheck: { minimumMs: 240, quietMs: 100, timeoutMs: 1000, loadingGraceMs: 600 },
+  select: { minimumMs: 240, quietMs: 100, timeoutMs: 1000, loadingGraceMs: 600 },
+  type: { minimumMs: 160, quietMs: 80, timeoutMs: 800, loadingGraceMs: 500 },
+  set_value: { minimumMs: 160, quietMs: 80, timeoutMs: 800, loadingGraceMs: 500 },
+  press_key: { minimumMs: 260, quietMs: 100, timeoutMs: 1200, loadingGraceMs: 800 },
+  scroll: { minimumMs: 140, quietMs: 80, timeoutMs: 700, loadingGraceMs: 400 },
+  focus: { minimumMs: 120, quietMs: 80, timeoutMs: 600, loadingGraceMs: 300 }
+};
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "collect_dom_snapshot") {
@@ -129,31 +142,56 @@ async function executeDOMAction(action) {
     };
   }
 
+  const stabilization = beginActionStabilization(actionName, element);
   switch (actionName) {
     case "click":
       element.click();
-      return verified(action, true, "OK");
+      return completeAction(actionName, stabilization, verified(action, true, "OK"));
+    case "double_click":
+      element.click();
+      element.click();
+      return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "focus":
       element.focus();
-      return verified(action, document.activeElement === element, "Focused");
+      return completeAction(
+        actionName,
+        stabilization,
+        verified(action, document.activeElement === element, "Focused")
+      );
     case "type":
-      return setTextLikeValue(action, element, (action.text || action.value || ""), false);
+      return completeAction(
+        actionName,
+        stabilization,
+        setTextLikeValue(action, element, (action.text || action.value || ""), false)
+      );
     case "set_value":
-      return setTextLikeValue(action, element, (action.text || action.value || ""), true);
+      return completeAction(
+        actionName,
+        stabilization,
+        setTextLikeValue(action, element, (action.text || action.value || ""), true)
+      );
     case "select":
-      return selectValue(action, element, action.value || action.text || "");
+      return completeAction(
+        actionName,
+        stabilization,
+        selectValue(action, element, action.value || action.text || "")
+      );
     case "check":
-      return setChecked(action, element, true);
+      return completeAction(actionName, stabilization, setChecked(action, element, true));
     case "uncheck":
-      return setChecked(action, element, false);
+      return completeAction(actionName, stabilization, setChecked(action, element, false));
     case "toggle":
       element.click();
-      return verified(action, true, "OK");
+      return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "press_key":
-      return pressKey(action, element || document.activeElement, action.key || "");
+      return completeAction(
+        actionName,
+        stabilization,
+        pressKey(action, element || document.activeElement, action.key || "")
+      );
     case "scroll":
       window.scrollBy(action.dx || 0, action.dy || scrollDelta(action.direction || ""));
-      return verified(action, true, "OK");
+      return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "wait":
     case "observe":
     case "screenshot":
@@ -321,6 +359,143 @@ function pressKey(action, element, key) {
 
 function verified(action, succeeded, message) {
   return { action, succeeded, message };
+}
+
+function beginActionStabilization(actionName, target) {
+  const config = ACTION_STABILIZATION[actionName];
+  if (!config) {
+    return null;
+  }
+
+  const state = {
+    config,
+    target,
+    startedAt: Date.now(),
+    lastChangeAt: Date.now(),
+    lastSignature: stabilizationSignature(target),
+    observer: null
+  };
+
+  if (typeof MutationObserver === "function") {
+    try {
+      state.observer = new MutationObserver(() => {
+        state.lastChangeAt = Date.now();
+      });
+      state.observer.observe(document.documentElement || document.body || document, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true
+      });
+    } catch (_error) {
+      state.observer = null;
+    }
+  }
+
+  return state;
+}
+
+async function completeAction(_actionName, stabilization, result) {
+  try {
+    if (result.succeeded && stabilization) {
+      await waitForActionStabilization(stabilization);
+    }
+    return result;
+  } finally {
+    if (stabilization?.observer) {
+      stabilization.observer.disconnect();
+    }
+  }
+}
+
+async function waitForActionStabilization(state) {
+  await delay(0);
+
+  const { config } = state;
+  while (Date.now() - state.startedAt < config.timeoutMs) {
+    const now = Date.now();
+    const signature = stabilizationSignature(state.target);
+    if (signature !== state.lastSignature) {
+      state.lastSignature = signature;
+      state.lastChangeAt = now;
+    }
+
+    const elapsed = now - state.startedAt;
+    const quietElapsed = now - state.lastChangeAt;
+    const loading = document.readyState !== "complete" && elapsed < config.loadingGraceMs;
+    if (elapsed >= config.minimumMs && quietElapsed >= config.quietMs && !loading) {
+      break;
+    }
+
+    await delay(40);
+  }
+}
+
+function stabilizationSignature(target) {
+  const active = document.activeElement ? `${stableKeyFor(document.activeElement)}:${domPathFor(document.activeElement)}` : "";
+  const interactiveCount = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).length;
+  return [
+    location.href,
+    document.readyState,
+    active,
+    targetState(target),
+    menuLikeElementCount(),
+    interactiveCount,
+    window.scrollX,
+    window.scrollY
+  ].join("|");
+}
+
+function targetState(element) {
+  if (!element) {
+    return "no-target";
+  }
+
+  const rect = typeof element.getBoundingClientRect === "function"
+    ? element.getBoundingClientRect()
+    : { x: 0, y: 0, width: 0, height: 0 };
+  return [
+    isElementConnected(element) ? "connected" : "detached",
+    Boolean(element.disabled || element.getAttribute("aria-disabled") === "true"),
+    Boolean(element.checked),
+    Boolean(element.selected),
+    "value" in element ? String(element.value || "") : textPreview(element),
+    Math.round(rect.x || 0),
+    Math.round(rect.y || 0),
+    Math.round(rect.width || 0),
+    Math.round(rect.height || 0)
+  ].join(":");
+}
+
+function isElementConnected(element) {
+  if (!element) {
+    return false;
+  }
+  if (typeof element.isConnected === "boolean") {
+    return element.isConnected;
+  }
+  if (element === document.body || element === document.documentElement) {
+    return true;
+  }
+
+  let current = element.parentElement;
+  while (current) {
+    if (current === document.body || current === document.documentElement) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function menuLikeElementCount() {
+  const roleNodes = Array.from(document.querySelectorAll("[role]"));
+  const roleCount = roleNodes.filter((element) => {
+    const role = roleFor(element).toLowerCase();
+    return ["dialog", "menu", "menuitem", "listbox", "option"].includes(role) ||
+      element.getAttribute("aria-modal") === "true";
+  }).length;
+  return roleCount + Array.from(document.querySelectorAll("dialog")).length;
 }
 
 function isVisible(element) {

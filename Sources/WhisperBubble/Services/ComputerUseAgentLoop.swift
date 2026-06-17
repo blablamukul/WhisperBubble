@@ -79,6 +79,7 @@ enum ComputerUseLoopEvent: Equatable {
     case observing(turn: Int, adapter: ComputerUseAdapterIndicator?)
     case planning(turn: Int, adapter: ComputerUseAdapterIndicator?)
     case acting(turn: Int, actions: [ComputerUseAgentAction], adapter: ComputerUseAdapterIndicator?)
+    case stabilizing(turn: Int, adapter: ComputerUseAdapterIndicator?)
     case awaitingApproval(turn: Int, preview: String, adapter: ComputerUseAdapterIndicator?)
 }
 
@@ -951,6 +952,7 @@ fileprivate final class ComputerUseLoopState {
     var actionCount = 0
     var previousActionResult: ComputerUseActionExecutionBatch?
     var lastObservation: ComputerUseObservation?
+    var staleChromeTargetRecoveries = 0
 
     init(input: ComputerUseAgentInput, configuration: ComputerUseLoopConfiguration) {
         self.input = input
@@ -1232,12 +1234,15 @@ final class ComputerUseAgentLoop {
             return .failed("Computer-use execution is unavailable.")
         }
 
+        let executionActions = Self.actionsForCurrentExecutionPass(actions, observation: observation)
+        let deferredActions = Array(actions.dropFirst(executionActions.count))
         eventHandler(.acting(
             turn: state.turnIndex,
-            actions: actions,
-            adapter: Self.adapterIndicator(for: actions, observation: observation)
+            actions: executionActions,
+            adapter: Self.adapterIndicator(for: executionActions, observation: observation)
         ))
-        let batch = await executor.executeComputerUseActions(actions, observation: observation)
+        let previousActionResult = state.previousActionResult
+        let batch = await executor.executeComputerUseActions(executionActions, observation: observation)
         state.previousActionResult = batch
         state.actionCount += batch.attemptedActions
 
@@ -1252,9 +1257,139 @@ final class ComputerUseAgentLoop {
         )
 
         if let failedAction = batch.failedAction {
+            if Self.shouldRecoverChromeStaleTargetFailure(
+                batch: batch,
+                observation: observation,
+                previousActionResult: previousActionResult,
+                state: state
+            ) {
+                state.staleChromeTargetRecoveries += 1
+                eventHandler(.stabilizing(turn: state.turnIndex, adapter: .chromeExtension))
+                ComputerUseTraceStore.writeTurn(
+                    traceID: state.traceID,
+                    turn: state.turnIndex,
+                    stage: "chrome_stale_target_recovery",
+                    payload: [
+                        "failed_action": failedAction.dictionaryValue(),
+                        "execution_result": batch.dictionaryValue(),
+                        "reason": "DOM target disappeared after a recent Chrome DOM mutation; re-observing without AX fallback."
+                    ]
+                )
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                return nil
+            }
             return .failed("Could not complete: \(failedAction.previewLine)")
         }
+        if !deferredActions.isEmpty {
+            eventHandler(.stabilizing(
+                turn: state.turnIndex,
+                adapter: Self.adapterIndicator(for: executionActions, observation: observation)
+            ))
+            ComputerUseTraceStore.writeTurn(
+                traceID: state.traceID,
+                turn: state.turnIndex,
+                stage: "native_action_batch_reobserve",
+                payload: [
+                    "executed_actions": executionActions.map { $0.dictionaryValue() },
+                    "deferred_actions": deferredActions.map { $0.dictionaryValue() },
+                    "reason": "Native UI mutation boundary reached; re-observing before executing deferred actions."
+                ]
+            )
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
         return nil
+    }
+
+    private static func actionsForCurrentExecutionPass(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) -> [ComputerUseAgentAction] {
+        guard actions.count > 1,
+              ComputerUseBackendSelector.preferredBackend(for: observation) != .chromeDOM
+        else {
+            return actions
+        }
+
+        for index in actions.indices.dropLast() {
+            let action = actions[index]
+            guard isNativeReobserveBoundaryAction(action) else {
+                continue
+            }
+            let nextActions = actions[actions.index(after: index)...]
+            if isTextEntryFocusClick(action, followedBy: nextActions) {
+                continue
+            }
+            return Array(actions.prefix(through: index))
+        }
+
+        return actions
+    }
+
+    private static func isNativeReobserveBoundaryAction(_ action: ComputerUseAgentAction) -> Bool {
+        switch action.normalizedAction {
+        case "click", "double_click", "select", "check", "uncheck", "toggle":
+            return true
+        case "press_key":
+            return ["return", "enter", "tab", "escape"].contains(action.key)
+        default:
+            return false
+        }
+    }
+
+    private static func isTextEntryFocusClick(
+        _ action: ComputerUseAgentAction,
+        followedBy nextActions: ArraySlice<ComputerUseAgentAction>
+    ) -> Bool {
+        guard action.normalizedAction == "click",
+              action.elementID != 0,
+              let nextAction = nextActions.first
+        else {
+            return false
+        }
+
+        return nextAction.elementID == action.elementID
+            && ["type", "set_value", "press_key"].contains(nextAction.normalizedAction)
+    }
+
+    private static func shouldRecoverChromeStaleTargetFailure(
+        batch: ComputerUseActionExecutionBatch,
+        observation: ComputerUseObservation,
+        previousActionResult: ComputerUseActionExecutionBatch?,
+        state: ComputerUseLoopState
+    ) -> Bool {
+        guard state.staleChromeTargetRecoveries == 0,
+              let webSemantics = observation.webSemantics,
+              webSemantics.status == .connected,
+              let failedResult = batch.results.first(where: { !$0.succeeded }),
+              isRecoverableDOMTargetFailureMessage(failedResult.message),
+              ComputerUseBrowserActionRouter.usesBrowser(
+                failedResult.action,
+                webTargetIDs: Set(webSemantics.nodes.map(\.id))
+              ),
+              previousActionResult?.results.contains(where: {
+                $0.succeeded && isPotentiallyMutatingWebAction($0.action)
+              }) == true
+        else {
+            return false
+        }
+
+        return isPotentiallyMutatingWebAction(failedResult.action)
+    }
+
+    private static func isRecoverableDOMTargetFailureMessage(_ message: String) -> Bool {
+        let normalized = message.lowercased()
+        return normalized.contains("dom target not found")
+            && (normalized.contains("chrome dom") || normalized.contains("ax fallback blocked"))
+    }
+
+    private static func isPotentiallyMutatingWebAction(_ action: ComputerUseAgentAction) -> Bool {
+        switch action.normalizedAction {
+        case "click", "double_click", "focus", "type", "set_value", "navigate",
+             "select", "press_key", "scroll", "drag", "check", "uncheck", "toggle":
+            return true
+        default:
+            return false
+        }
     }
 
     private static func adapterIndicator(for observation: ComputerUseObservation) -> ComputerUseAdapterIndicator? {
@@ -1406,9 +1541,16 @@ enum ComputerUseRiskPolicy {
             "submit", "send", "sent", "delete", "remove", "trash",
             "purchase", "buy", "pay", "payment", "checkout", "approve",
             "archive", "upload", "share", "authorize", "login", "password",
-            "credential", "credentials", "otp", "mfa", "2fa", "oauth", "key"
+            "credential", "credentials", "otp", "mfa", "2fa", "oauth",
+            "secret", "token"
         ]
-        guard !words.isDisjoint(with: alwaysAsk) else {
+        let alwaysAskMatches = words.intersection(alwaysAsk)
+        guard !alwaysAskMatches.isEmpty else {
+            return false
+        }
+
+        if alwaysAskMatches == Set(["submit"]),
+           isBenignAIChatPromptSubmission(actions: actions, observation: observation) {
             return false
         }
 
@@ -1430,6 +1572,49 @@ enum ComputerUseRiskPolicy {
             "recipient", "recipients", "subject"
         ]
         return !words.isDisjoint(with: mailContext)
+    }
+
+    private static func isBenignAIChatPromptSubmission(
+        actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) -> Bool {
+        let hasTextEntry = actions.contains {
+            ["type", "set_value"].contains($0.normalizedAction)
+                && !$0.primaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasTextEntry else { return false }
+
+        let submitsWithKeyboard = actions.contains {
+            $0.normalizedAction == "press_key"
+                && ["return", "enter"].contains($0.key)
+        }
+        guard submitsWithKeyboard else { return false }
+
+        var fragments: [String] = []
+        fragments.append(observation.appName ?? "")
+        fragments.append(observation.bundleIdentifier ?? "")
+        fragments.append(observation.windowTitle ?? "")
+        fragments.append(contentsOf: observation.visibleText.prefix(80))
+        fragments.append(contentsOf: observation.controls.flatMap { [$0.label, $0.role, $0.valuePreview ?? ""] })
+        fragments.append(contentsOf: observation.nodes.prefix(200).flatMap { [$0.label, $0.role, $0.placeholder, $0.valuePreview ?? ""] })
+        fragments.append(contentsOf: actions.map { "\($0.label) \($0.action) \($0.key)" })
+        let words = Set(normalizedWords(in: fragments.joined(separator: " ")))
+
+        let chatContext: Set<String> = [
+            "ai", "ask", "assistant", "chat", "chatgpt", "claude",
+            "copilot", "gemini", "message", "prompt"
+        ]
+        guard !words.isDisjoint(with: chatContext) else {
+            return false
+        }
+
+        let sensitiveContext: Set<String> = [
+            "email", "mail", "gmail", "outlook", "recipient", "recipients",
+            "purchase", "payment", "checkout", "delete", "remove", "trash",
+            "password", "credential", "credentials", "otp", "mfa", "2fa",
+            "oauth", "authorize", "approval", "approve"
+        ]
+        return words.isDisjoint(with: sensitiveContext)
     }
 
     private static func riskText(for action: ComputerUseAgentAction) -> String {

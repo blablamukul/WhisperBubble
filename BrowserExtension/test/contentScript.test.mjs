@@ -53,6 +53,7 @@ class FakeElement {
       pointerEvents: options.pointerEvents || "auto"
     };
     this.options = options.options || [];
+    this.onClick = options.onClick || null;
   }
 
   get id() {
@@ -100,11 +101,24 @@ class FakeElement {
         this.checked = !this.checked;
       }
     }
+    if (this.onClick) {
+      this.onClick(this);
+    }
   }
 
   dispatchEvent(event) {
     this.events.push(event);
     return true;
+  }
+
+  remove() {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+      this.parentElement = null;
+    }
+    if (this.ownerDocument) {
+      this.ownerDocument.detach(this);
+    }
   }
 
   closest(selectorList) {
@@ -143,6 +157,13 @@ class FakeDocument {
     }
     for (const child of element.children) {
       this.attach(child);
+    }
+  }
+
+  detach(element) {
+    this.elements = this.elements.filter((candidate) => candidate !== element);
+    for (const child of element.children) {
+      this.detach(child);
     }
   }
 
@@ -357,4 +378,49 @@ test("executeDOMActions stops after first failed target lookup", async () => {
   assert.equal(results[0].succeeded, false);
   assert.equal(results[0].message, "DOM target not found");
   assert.equal(nameInput.value, "");
+});
+
+test("executeDOMActions waits for delayed SPA replacement after click", async () => {
+  const document = new FakeDocument();
+  const newWorkItem = new FakeElement("button", { "aria-label": "New Work Item" }, {
+    innerText: "New Work Item",
+    onClick() {
+      const menu = new FakeElement("div", { role: "menu", "aria-label": "New Work Item" });
+      const task = new FakeElement("button", { "aria-label": "Task" }, {
+        innerText: "Task",
+        onClick(target) {
+          setTimeout(() => {
+            menu.remove();
+          }, 20);
+          setTimeout(() => {
+            const title = new FakeElement("input", {
+              id: "title",
+              "aria-label": "Title",
+              placeholder: "Enter title"
+            });
+            document.body.append(title);
+          }, 180);
+          target.disabled = true;
+        }
+      });
+      menu.append(task);
+      document.body.append(menu);
+    }
+  });
+  document.body.append(newWorkItem);
+  const adapter = await loadAdapter(document);
+
+  let results = await adapter.executeDOMActions([
+    { action: "click", stable_key: "button:New Work Item" }
+  ]);
+  assert.deepEqual(results.map((result) => result.succeeded), [true]);
+
+  results = await adapter.executeDOMActions([
+    { action: "click", stable_key: "button:Task" }
+  ]);
+
+  assert.deepEqual(results.map((result) => result.succeeded), [true]);
+  const snapshot = adapter.collectDOMSnapshot();
+  assert.equal(snapshot.nodes.some((node) => node.stable_key === "button:Task"), false);
+  assert.ok(snapshot.nodes.some((node) => node.stable_key === "input:title"));
 });

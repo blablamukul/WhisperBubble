@@ -143,6 +143,7 @@ struct ComputerUseStatus: Equatable {
         case observing
         case planning
         case acting
+        case stabilizing
         case awaitingApproval
         case resuming
 
@@ -154,6 +155,8 @@ struct ComputerUseStatus: Equatable {
                 "Planning Step"
             case .acting:
                 "Taking Action"
+            case .stabilizing:
+                "Waiting for Page"
             case .awaitingApproval:
                 "Waiting Approval"
             case .resuming:
@@ -879,14 +882,14 @@ final class WhisperBubbleModel: ObservableObject {
         scheduleClose()
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, closeDelay: TimeInterval = 2.2) {
         audioCapture.stop()
         realtimeClient?.disconnect()
         realtimeClient = nil
         isPushActive = false
         activeComputerUseTask = nil
         mode = .failed(message)
-        scheduleClose(after: 2.2)
+        scheduleClose(after: closeDelay)
     }
 
     private func scheduleClose(after delay: TimeInterval = 0.8) {
@@ -1420,6 +1423,11 @@ final class WhisperBubbleModel: ObservableObject {
             let detail = actions.map(\.previewLine).joined(separator: "\n")
             updateComputerUseStatus(stage: .acting, turn: nil, detail: detail, adapter: adapter)
             setTranscript(detail, animated: true)
+        case .stabilizing(let turn, let adapter):
+            mode = .controllingApp
+            let detail = "Waiting for the page to settle"
+            updateComputerUseStatus(stage: .stabilizing, turn: turn, detail: detail, adapter: adapter)
+            setTranscript(detail, animated: false)
         case .awaitingApproval(let turn, let preview, let adapter):
             updateComputerUseStatus(stage: .awaitingApproval, turn: turn, detail: preview, adapter: adapter)
             setTranscript(preview, animated: true)
@@ -1512,7 +1520,7 @@ final class WhisperBubbleModel: ObservableObject {
         case .failed:
             finishComputerUseBrowserSession()
             computerUseStatus = nil
-            fail(result.failureReason ?? result.summary)
+            fail(result.failureReason ?? result.summary, closeDelay: 4.2)
             return false
         case .blocked, .maxTurnsReached:
             finishComputerUseBrowserSession()

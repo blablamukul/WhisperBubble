@@ -168,6 +168,105 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(executor.executedActions, [[sendAction]])
     }
 
+    func testFullAccessDoesNotPauseForBenignGeminiPromptSubmission() async {
+        let setPrompt = ComputerUseAgentAction(
+            action: "set_value",
+            elementID: 1056,
+            label: "Ask Gemini",
+            text: "write a poem on cow"
+        )
+        let submitPrompt = ComputerUseAgentAction(
+            action: "press_key",
+            elementID: 1056,
+            label: "Ask Gemini",
+            key: "return"
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.geminiObservation(promptExecutable: false),
+            Self.geminiObservation(promptExecutable: true)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [setPrompt, submitPrompt],
+                summary: "",
+                question: "",
+                reason: "Enter the requested prompt and submit it."
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Submitted", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let result = await loop.start(input: Self.geminiInput("ask Gemini to write a poem on cow agent bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Submitted")
+        XCTAssertEqual(executor.executedActions, [[setPrompt, submitPrompt]])
+        XCTAssertEqual(observer.captureCount, 2)
+    }
+
+    func testNativeActionBatchReobservesAfterMutatingClickBeforeTyping() async {
+        let newChat = ComputerUseAgentAction(action: "click", elementID: 13, label: "New chat")
+        let setPrompt = ComputerUseAgentAction(
+            action: "set_value",
+            elementID: 1056,
+            label: "Ask Gemini",
+            text: "write a poem on cow"
+        )
+        let submitPrompt = ComputerUseAgentAction(
+            action: "press_key",
+            elementID: 1056,
+            label: "Ask Gemini",
+            key: "return"
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.geminiObservation(promptExecutable: false),
+            Self.geminiObservation(promptExecutable: true),
+            Self.geminiObservation(promptExecutable: true)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [newChat, setPrompt, submitPrompt],
+                summary: "",
+                question: "",
+                reason: "Start a fresh Gemini chat, enter the requested prompt, and submit it."
+            ),
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [setPrompt, submitPrompt],
+                summary: "",
+                question: "",
+                reason: "Enter the requested prompt and submit it."
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Submitted", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+        var events: [ComputerUseLoopEvent] = []
+
+        let result = await loop.start(input: Self.geminiInput("ask Gemini to write a poem on cow agent bubble")) { event in
+            events.append(event)
+        }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Submitted")
+        XCTAssertEqual(executor.executedActions, [[newChat], [setPrompt, submitPrompt]])
+        XCTAssertEqual(observer.captureCount, 3)
+        XCTAssertTrue(events.contains(.stabilizing(turn: 0, adapter: nil)))
+    }
+
     func testFullAccessStillPausesForIrreversibleSideEffects() async {
         let observer = FakeComputerUseObserver(observations: [
             Self.observation()
@@ -326,6 +425,60 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(result.outcome, .done)
         XCTAssertTrue(events.contains(.planning(turn: 0, adapter: .chromeExtension)))
         XCTAssertTrue(events.contains(.acting(turn: 0, actions: [action], adapter: .chromeExtension)))
+    }
+
+    func testChromeStaleDOMTargetFailureReobservesOnceAfterMutatingAction() async {
+        let taskAction = ComputerUseAgentAction(action: "click", elementID: 241, label: "Task")
+        let menuSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://dev.azure.com/example/_workitems"),
+            activeElementID: nil,
+            nodes: [Self.webButton(id: 241, accessibleName: "Task")],
+            visibleText: ["New Work Item", "Epic", "Issue", "Task"]
+        )
+        let formSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://dev.azure.com/example/_workitems"),
+            activeElementID: 330,
+            nodes: [Self.webNode(id: 330, accessibleName: "Title")],
+            visibleText: ["New Task", "Title", "Assigned To"]
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: menuSemantics),
+            Self.observation(webSemantics: menuSemantics),
+            Self.observation(webSemantics: formSemantics)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [taskAction], summary: "", question: "", reason: "Open Task form"),
+            ComputerUseAgentDecision(kind: .actions, actions: [taskAction], summary: "", question: "", reason: "Retry stale menu item"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Task form ready", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor(batches: [
+            ComputerUseActionExecutionBatch(results: [
+                ComputerUseActionExecutionResult(action: taskAction, succeeded: true, message: "OK")
+            ]),
+            ComputerUseActionExecutionBatch(results: [
+                ComputerUseActionExecutionResult(
+                    action: taskAction,
+                    succeeded: false,
+                    message: "Chrome DOM failed: DOM target not found; AX fallback blocked for Chrome adapter workflow."
+                )
+            ])
+        ])
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+        var events: [ComputerUseLoopEvent] = []
+
+        let result = await loop.start(input: Self.chromeInput("create a new work item named Test Work Item agent bubble")) { event in
+            events.append(event)
+        }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Task form ready")
+        XCTAssertEqual(observer.captureCount, 3)
+        XCTAssertEqual(provider.requests.count, 3)
+        XCTAssertEqual(executor.executedActions, [[taskAction], [taskAction]])
+        XCTAssertTrue(events.contains(.stabilizing(turn: 1, adapter: .chromeExtension)))
+        XCTAssertEqual(provider.requests.last?.previousActionResult?.failedAction, taskAction)
     }
 
     func testLoopBlocksWhisperBubbleSelfControlBeforeProviderRequest() async {
@@ -652,6 +805,114 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         )
     }
 
+    private static func geminiInput(_ text: String) -> ComputerUseAgentInput {
+        ComputerUseAgentInput(
+            rawTranscript: text,
+            commandWord: "bubble",
+            appContext: AppContext(
+                name: "Gemini",
+                bundleIdentifier: "com.google.GeminiMacOS",
+                processIdentifier: nil
+            )
+        )
+    }
+
+    private static func geminiObservation(promptExecutable: Bool) -> ComputerUseObservation {
+        let windowNode = ComputerUseAccessibilityNode(
+            id: 1,
+            parentID: nil,
+            depth: 0,
+            role: "AXWindow",
+            label: "Gemini - Azure Boards Time Tracking Extensions",
+            title: "Gemini - Azure Boards Time Tracking Extensions",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:0 y:96 w:1470 h:827",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXRaise"]
+        )
+        let newChatNode = ComputerUseAccessibilityNode(
+            id: 13,
+            parentID: 1,
+            depth: 8,
+            role: "AXButton",
+            label: "New chat",
+            title: "",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:24 y:807 w:168 h:31",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+        let promptNode = ComputerUseAccessibilityNode(
+            id: 1056,
+            parentID: 1,
+            depth: 5,
+            role: "AXTextArea",
+            label: "Ask Gemini",
+            title: "",
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: "x:515 y:116 w:594 h:30",
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: true,
+            actions: ["AXShowMenu"]
+        )
+        var controls = [
+            ComputerUseControlDescriptor(
+                id: newChatNode.id,
+                label: newChatNode.label,
+                role: newChatNode.role,
+                valuePreview: newChatNode.valuePreview,
+                frameDescription: newChatNode.frameDescription,
+                nearbyText: [],
+                isSettable: newChatNode.isSettable,
+                actions: newChatNode.actions
+            )
+        ]
+        if promptExecutable {
+            controls.append(
+                ComputerUseControlDescriptor(
+                    id: promptNode.id,
+                    label: promptNode.label,
+                    role: promptNode.role,
+                    valuePreview: promptNode.valuePreview,
+                    frameDescription: promptNode.frameDescription,
+                    nearbyText: [],
+                    isSettable: promptNode.isSettable,
+                    actions: promptNode.actions
+                )
+            )
+        }
+
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "Gemini",
+            bundleIdentifier: "com.google.GeminiMacOS",
+            windowTitle: "Gemini - Azure Boards Time Tracking Extensions",
+            focusedElementID: nil,
+            controls: controls,
+            nodes: [windowNode, newChatNode, promptNode],
+            visibleText: [
+                "Gemini - Azure Boards Time Tracking Extensions",
+                "New chat",
+                "Ask Gemini"
+            ],
+            webSemantics: nil,
+            screenshot: nil,
+            diff: .empty
+        )
+    }
+
     private static func providerRequestWithScreenshot(base64Data: String) -> ComputerUseAgentProviderRequest {
         ComputerUseAgentProviderRequest(
             goal: "book a flight to Delhi next Friday agent bubble",
@@ -785,6 +1046,39 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         )
     }
 
+    private static func webButton(id: Int, accessibleName: String) -> ComputerUseWebSemanticNode {
+        ComputerUseWebSemanticNode(
+            id: id,
+            stableKey: "button:\(accessibleName)",
+            role: "button",
+            tag: "button",
+            type: "",
+            accessibleName: accessibleName,
+            label: "",
+            placeholder: "",
+            title: "",
+            alt: "",
+            textPreview: accessibleName,
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: false,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body button",
+            iframePath: "",
+            shadowPath: "",
+            nearbyText: [],
+            formContext: [],
+            actions: [.click, .focus]
+        )
+    }
+
     private static func webNode(id: Int, accessibleName: String) -> ComputerUseWebSemanticNode {
         ComputerUseWebSemanticNode(
             id: id,
@@ -864,13 +1158,21 @@ private final class FakeComputerUseObserver: ComputerUseObserving {
 
 @MainActor
 private final class FakeComputerUseExecutor: ComputerUseActionExecuting {
+    private var batches: [ComputerUseActionExecutionBatch]
     private(set) var executedActions: [[ComputerUseAgentAction]] = []
+
+    init(batches: [ComputerUseActionExecutionBatch] = []) {
+        self.batches = batches
+    }
 
     func executeComputerUseActions(
         _ actions: [ComputerUseAgentAction],
         observation: ComputerUseObservation
     ) async -> ComputerUseActionExecutionBatch {
         executedActions.append(actions)
+        if !batches.isEmpty {
+            return batches.removeFirst()
+        }
         return ComputerUseActionExecutionBatch(
             results: actions.map {
                 ComputerUseActionExecutionResult(action: $0, succeeded: true, message: "OK")
