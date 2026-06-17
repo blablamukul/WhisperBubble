@@ -380,6 +380,34 @@ test("executeDOMActions stops after first failed target lookup", async () => {
   assert.equal(nameInput.value, "");
 });
 
+test("visual actor keyframes keep positive dimensions in tiny viewports", async () => {
+  const { document } = fixtureDocument();
+  const adapter = await loadAdapter(document);
+
+  globalThis.window.innerWidth = 0;
+  globalThis.window.innerHeight = 0;
+
+  const frame = adapter.boundedVisualFrame({
+    left: 12,
+    top: 18,
+    width: 120,
+    height: 44,
+    radius: 22
+  });
+  const keyframe = adapter.visualActorKeyframe(frame);
+
+  assert.ok(frame.width > 0);
+  assert.ok(frame.height > 0);
+  assert.ok(Number.isFinite(frame.left));
+  assert.ok(Number.isFinite(frame.top));
+  assert.ok(Number.parseFloat(keyframe.width) > 0);
+  assert.ok(Number.parseFloat(keyframe.height) > 0);
+  assert.doesNotMatch(keyframe.width, /^-/);
+  assert.doesNotMatch(keyframe.height, /^-/);
+  assert.doesNotMatch(keyframe.width, /NaN/);
+  assert.doesNotMatch(keyframe.height, /NaN/);
+});
+
 test("executeDOMActions waits for delayed SPA replacement after click", async () => {
   const document = new FakeDocument();
   const newWorkItem = new FakeElement("button", { "aria-label": "New Work Item" }, {

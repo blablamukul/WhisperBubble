@@ -130,6 +130,7 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
             )
             automationSessionTabID = claimedTab.tabID
             automationSessionTab = claimedTab
+            await beginBrowserVisualSession(tabID: claimedTab.tabID)
             return claimedTab
         } catch {
             browserBridgeLogger.error("Browser session claim failed: \(error.localizedDescription, privacy: .public)")
@@ -143,6 +144,7 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
                 )
                 automationSessionTabID = createdTab.tabID
                 automationSessionTab = createdTab
+                await beginBrowserVisualSession(tabID: createdTab.tabID)
                 return createdTab
             } catch {
                 browserBridgeLogger.error("Browser session tab creation failed: \(error.localizedDescription, privacy: .public)")
@@ -172,9 +174,15 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
     }
 
     func endBrowserAutomationSession() {
+        let tabID = automationSessionTabID
         automationSessionTabID = nil
         automationSessionTab = nil
         targetsByID = [:]
+        if let tabID {
+            Task { [weak self] in
+                await self?.endBrowserVisualSession(tabID: tabID)
+            }
+        }
     }
 
     private func handleListenerState(_ state: NWListener.State) {
@@ -506,6 +514,32 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
             throw ComputerUseBrowserBridgeError.malformedResponse
         }
         return tab
+    }
+
+    private func beginBrowserVisualSession(tabID: Int) async {
+        do {
+            _ = try await sendRaw([
+                "id": UUID().uuidString,
+                "type": ComputerUseBrowserNativeMessageKind.beginVisualSession.rawValue,
+                "tab_id": tabID,
+                "full_access": fullAccessProvider()
+            ], timeoutNanoseconds: 2_000_000_000)
+        } catch {
+            browserBridgeLogger.error("Browser visual session begin failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func endBrowserVisualSession(tabID: Int) async {
+        do {
+            _ = try await sendRaw([
+                "id": UUID().uuidString,
+                "type": ComputerUseBrowserNativeMessageKind.endVisualSession.rawValue,
+                "tab_id": tabID,
+                "full_access": fullAccessProvider()
+            ], timeoutNanoseconds: 2_000_000_000)
+        } catch {
+            browserBridgeLogger.error("Browser visual session end failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func browserPayload(for action: ComputerUseAgentAction) -> [String: Any] {

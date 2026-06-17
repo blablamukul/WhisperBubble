@@ -11,7 +11,7 @@ protocol BubblePresenting: AnyObject {
 }
 
 @MainActor
-final class BubbleWindowController: BubblePresenting {
+final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizing {
     private let model: WhisperBubbleModel
     private var window: NSWindow?
     private var anchorFrame: CGRect?
@@ -20,6 +20,7 @@ final class BubbleWindowController: BubblePresenting {
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedFrame: CGRect = .zero
     private var glassEffectView: NSView?
+    private let computerUseOverlay = ComputerUseActionOverlayController()
 
     init(model: WhisperBubbleModel) {
         self.model = model
@@ -46,6 +47,27 @@ final class BubbleWindowController: BubblePresenting {
 
     func hide() {
         window?.orderOut(nil)
+    }
+
+    func beginComputerUseVisualization() {
+        let sourceFrame = lastAppliedFrame == .zero ? window?.frame : lastAppliedFrame
+        computerUseOverlay.begin(sourceFrame: sourceFrame)
+    }
+
+    func visualizeComputerUseActions(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation
+    ) async {
+        let sourceFrame = lastAppliedFrame == .zero ? window?.frame : lastAppliedFrame
+        await computerUseOverlay.visualize(
+            actions: actions,
+            observation: observation,
+            sourceFrame: sourceFrame
+        )
+    }
+
+    func hideComputerUseVisualization() {
+        computerUseOverlay.hide()
     }
 
     private func ensureWindow() -> NSWindow {

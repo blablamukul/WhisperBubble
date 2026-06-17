@@ -116,6 +116,18 @@ async function handleNativeMessage(message) {
           type: "tabs",
           tabs: [await activateTab(message.tab_id)]
         });
+      case "begin_visual_session":
+        return postToNative({
+          id: message.id,
+          type: "visual_session_result",
+          result: await sendVisualSessionMessage(message.tab_id, "begin_visual_session")
+        });
+      case "end_visual_session":
+        return postToNative({
+          id: message.id,
+          type: "visual_session_result",
+          result: await sendVisualSessionMessage(message.tab_id, "end_visual_session")
+        });
       case "observe_tab":
         return postToNative({
           id: message.id,
@@ -269,6 +281,9 @@ async function executeActions(tabId, actions) {
     if (result.succeeded) {
       await waitForTabStabilization(tab.id, action);
       frames = await framesForTab(tab.id);
+      if (normalizedAction(action.action || action.type || "") === "navigate") {
+        await sendVisualSessionMessage(tab.id, "begin_visual_session");
+      }
     }
     if (!result.succeeded) {
       break;
@@ -333,6 +348,22 @@ async function executeActionInFrames(tabId, frames, action) {
     succeeded: false,
     message: "DOM target not found"
   };
+}
+
+async function sendVisualSessionMessage(tabId, type) {
+  try {
+    const tab = await activeOrRequestedTab(tabId);
+    const response = await sendTabMessage(tab.id, { type }, 0);
+    return {
+      succeeded: response?.succeeded !== false,
+      message: response?.message || "OK"
+    };
+  } catch (error) {
+    return {
+      succeeded: false,
+      message: error && error.message ? error.message : String(error)
+    };
+  }
 }
 
 async function sendTabMessage(tabId, message, frameId = 0) {

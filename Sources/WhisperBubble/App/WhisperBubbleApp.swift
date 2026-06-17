@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.bubbleWindow = bubbleWindow
 
         model.bubblePresenter = bubbleWindow
+        model.computerUseActionVisualizer = bubbleWindow
         model.onShortcutChanged = { [weak self] shortcut in
             self?.registerHotKey(shortcut)
         }

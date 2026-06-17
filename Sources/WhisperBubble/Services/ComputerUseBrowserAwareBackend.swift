@@ -12,14 +12,17 @@ extension AccessibilityBridge: ComputerUseApplicationActivating {}
 final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseActionExecuting {
     private let accessibilityBackend: any ComputerUseObserving & ComputerUseActionExecuting
     private let browserBackend: any BrowserSemanticObserving & BrowserActionExecuting
+    private let nativeActionVisualizerProvider: () -> (any ComputerUseActionVisualizing)?
     private var targetAppContext: AppContext?
 
     init(
         accessibilityBackend: any ComputerUseObserving & ComputerUseActionExecuting,
-        browserBackend: any BrowserSemanticObserving & BrowserActionExecuting
+        browserBackend: any BrowserSemanticObserving & BrowserActionExecuting,
+        nativeActionVisualizerProvider: @escaping () -> (any ComputerUseActionVisualizing)? = { nil }
     ) {
         self.accessibilityBackend = accessibilityBackend
         self.browserBackend = browserBackend
+        self.nativeActionVisualizerProvider = nativeActionVisualizerProvider
     }
 
     func beginComputerUseSession(appContext: AppContext?) async {
@@ -28,6 +31,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
               let sessionManager = browserBackend as? BrowserAutomationSessionManaging
         else { return }
 
+        nativeActionVisualizerProvider()?.hideComputerUseVisualization()
         _ = await sessionManager.beginBrowserAutomationSession()
     }
 
@@ -65,6 +69,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         if isChrome(accessibilityObservation.bundleIdentifier),
            let sessionManager,
            sessionManager.browserAutomationSessionTab == nil {
+            nativeActionVisualizerProvider()?.hideComputerUseVisualization()
             _ = await sessionManager.beginBrowserAutomationSession()
         }
         guard isChrome(accessibilityObservation.bundleIdentifier),
@@ -98,6 +103,10 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                 })
             }
             await restoreTargetApplicationIfNeeded()
+            await nativeActionVisualizerProvider()?.visualizeComputerUseActions(
+                actions,
+                observation: observation
+            )
             return await accessibilityBackend.executeComputerUseActions(actions, observation: observation)
         }
 
@@ -132,6 +141,10 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                     break
                 }
                 await restoreTargetApplicationIfNeeded()
+                await nativeActionVisualizerProvider()?.visualizeComputerUseActions(
+                    group.actions,
+                    observation: observation
+                )
                 let batch = await accessibilityBackend.executeComputerUseActions(
                     group.actions,
                     observation: observation

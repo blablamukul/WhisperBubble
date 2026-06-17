@@ -234,12 +234,16 @@ final class WhisperBubbleModel: ObservableObject {
     )
     private lazy var computerUseBackend = ComputerUseBrowserAwareBackend(
         accessibilityBackend: accessibilityBridge,
-        browserBackend: browserBridge
+        browserBackend: browserBridge,
+        nativeActionVisualizerProvider: { [weak self] in
+            self?.computerUseActionVisualizer
+        }
     )
     var onShortcutChanged: ((HotKeyShortcut) -> Void)?
     var onShortcutRecordingChanged: ((Bool) -> Void)?
 
     weak var bubblePresenter: BubblePresenting?
+    weak var computerUseActionVisualizer: ComputerUseActionVisualizing?
 
     private let config = CodexProxyConfig.load()
     private let audioCapture = AudioCaptureService()
@@ -609,6 +613,7 @@ final class WhisperBubbleModel: ObservableObject {
         approvalRequest = nil
         pendingComputerUseApproval = nil
         pendingBrowserHostApproval = nil
+        computerUseActionVisualizer?.hideComputerUseVisualization()
         browserBridge.stop()
     }
 
@@ -816,6 +821,13 @@ final class WhisperBubbleModel: ObservableObject {
                     isFullAccess: llmSettings.computerUseFullAccess,
                     adapter: nil
                 )
+                updateComputerUseVisualSurfaces(adapter: nil)
+                if ComputerUseVisualSurfaceRouting.shouldUseNativeActionOverlay(
+                    adapter: nil,
+                    appContext: pendingAppContext
+                ) {
+                    computerUseActionVisualizer?.beginComputerUseVisualization()
+                }
                 await computerUseBackend.beginComputerUseSession(appContext: pendingAppContext)
                 activeComputerUseTask = completionTask
                 let loop = ComputerUseAgentLoop(
@@ -836,6 +848,7 @@ final class WhisperBubbleModel: ObservableObject {
                     }
                 )
                 if Task.isCancelled {
+                    finishComputerUseBrowserSession()
                     activeComputerUseTask = nil
                     return
                 }
@@ -889,6 +902,7 @@ final class WhisperBubbleModel: ObservableObject {
         isPushActive = false
         activeComputerUseTask = nil
         mode = .failed(message)
+        bubblePresenter?.show(near: pendingFocusedFrame, level: level)
         scheduleClose(after: closeDelay)
     }
 
@@ -1056,6 +1070,7 @@ final class WhisperBubbleModel: ObservableObject {
                 detail: "Reading \(approval.host)",
                 adapter: .chromeExtension
             )
+            updateComputerUseVisualSurfaces(adapter: .chromeExtension)
             Task {
                 let result = await loop.resumeAfterBrowserHostApproval(
                     approval,
@@ -1082,6 +1097,7 @@ final class WhisperBubbleModel: ObservableObject {
             detail: "Returning to \(pendingAppContext?.name ?? "the app")",
             adapter: computerUseStatus?.adapter
         )
+        updateComputerUseVisualSurfaces(adapter: computerUseStatus?.adapter)
         let task = Task { [weak self] in
             guard let self else { return }
             await restorePendingTargetForComputerUseApproval(approval)
@@ -1092,6 +1108,7 @@ final class WhisperBubbleModel: ObservableObject {
                 }
             )
             if Task.isCancelled {
+                self.finishComputerUseBrowserSession()
                 self.activeComputerUseTask = nil
                 return
             }
@@ -1132,6 +1149,7 @@ final class WhisperBubbleModel: ObservableObject {
         isPushActive = false
         setTranscript("Computer use stopped", animated: true)
         mode = .cancelled
+        bubblePresenter?.show(near: pendingFocusedFrame, level: level)
         scheduleClose(after: 1.2)
     }
 
@@ -1413,25 +1431,30 @@ final class WhisperBubbleModel: ObservableObject {
             let detail = "Reading \(pendingAppContext?.name ?? "active app")"
             updateComputerUseStatus(stage: .observing, turn: turn, detail: detail, adapter: adapter)
             setTranscript(detail, animated: false)
+            updateComputerUseVisualSurfaces(adapter: adapter)
         case .planning(let turn, let adapter):
             mode = .planningApp
             let detail = "Choosing the next step"
             updateComputerUseStatus(stage: .planning, turn: turn, detail: detail, adapter: adapter)
             setTranscript(detail, animated: false)
+            updateComputerUseVisualSurfaces(adapter: adapter)
         case .acting(_, let actions, let adapter):
             mode = .actingApp
             let detail = actions.map(\.previewLine).joined(separator: "\n")
             updateComputerUseStatus(stage: .acting, turn: nil, detail: detail, adapter: adapter)
             setTranscript(detail, animated: true)
+            updateComputerUseVisualSurfaces(adapter: adapter)
         case .stabilizing(let turn, let adapter):
             mode = .controllingApp
             let detail = "Waiting for the page to settle"
             updateComputerUseStatus(stage: .stabilizing, turn: turn, detail: detail, adapter: adapter)
             setTranscript(detail, animated: false)
+            updateComputerUseVisualSurfaces(adapter: adapter)
         case .awaitingApproval(let turn, let preview, let adapter):
             updateComputerUseStatus(stage: .awaitingApproval, turn: turn, detail: preview, adapter: adapter)
             setTranscript(preview, animated: true)
             mode = .awaitingApproval
+            updateComputerUseVisualSurfaces(adapter: adapter)
         }
     }
 
@@ -1486,6 +1509,7 @@ final class WhisperBubbleModel: ObservableObject {
                 cancelTitle: "Cancel"
             )
             mode = .awaitingApproval
+            updateComputerUseVisualSurfaces(adapter: computerUseStatus?.adapter)
             realtimeClient?.disconnect()
             realtimeClient = nil
             return false
@@ -1509,6 +1533,7 @@ final class WhisperBubbleModel: ObservableObject {
                 cancelTitle: "Block"
             )
             mode = .awaitingApproval
+            updateComputerUseVisualSurfaces(adapter: .chromeExtension)
             realtimeClient?.disconnect()
             realtimeClient = nil
             return false
@@ -1548,11 +1573,29 @@ final class WhisperBubbleModel: ObservableObject {
         computerUseStatus = nil
         setTranscript(message, animated: true)
         mode = .blocked(message)
+        bubblePresenter?.show(near: pendingFocusedFrame, level: level)
         scheduleClose(after: 3.2)
     }
 
     private func finishComputerUseBrowserSession() {
+        computerUseActionVisualizer?.hideComputerUseVisualization()
         computerUseBackend.endComputerUseSession()
+    }
+
+    private func updateComputerUseVisualSurfaces(adapter: ComputerUseAdapterIndicator?) {
+        if ComputerUseVisualSurfaceRouting.shouldShowNativeStatusPanel(
+            adapter: adapter,
+            appContext: pendingAppContext
+        ) {
+            bubblePresenter?.show(near: pendingFocusedFrame, level: level)
+        }
+
+        if !ComputerUseVisualSurfaceRouting.shouldUseNativeActionOverlay(
+            adapter: adapter,
+            appContext: pendingAppContext
+        ) {
+            computerUseActionVisualizer?.hideComputerUseVisualization()
+        }
     }
 
     private func executePreparedComputerUse(

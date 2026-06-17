@@ -29,6 +29,20 @@ const ACTION_STABILIZATION = {
   scroll: { minimumMs: 140, quietMs: 80, timeoutMs: 700, loadingGraceMs: 400 },
   focus: { minimumMs: 120, quietMs: 80, timeoutMs: 600, loadingGraceMs: 300 }
 };
+const VISUAL_OVERLAY_ROOT_ID = "whisperbubble-computer-use-visual-root";
+const VISUAL_OVERLAY_STYLE_ID = "whisperbubble-computer-use-visual-style";
+const VISUAL_ANCHOR_FALLBACK_MARGIN = 72;
+const VISUAL_COMPACT_SIZE = 34;
+const VISUAL_FRAME_INSET = 8;
+const VISUAL_MIN_VIEWPORT_SIZE = VISUAL_COMPACT_SIZE + VISUAL_FRAME_INSET * 2;
+
+const visualState = {
+  anchor: null,
+  actorFrame: null,
+  sessionLayer: null,
+  actor: null,
+  activeActorAnimation: null
+};
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "collect_dom_snapshot") {
@@ -45,6 +59,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           message: error && error.message ? error.message : String(error)
         }]
       }));
+    return true;
+  }
+
+  if (message.type === "begin_visual_session") {
+    beginVisualSession();
+    sendResponse({ succeeded: true, message: "OK" });
+    return true;
+  }
+
+  if (message.type === "end_visual_session") {
+    endVisualSession();
+    sendResponse({ succeeded: true, message: "OK" });
     return true;
   }
 
@@ -142,6 +168,8 @@ async function executeDOMAction(action) {
     };
   }
 
+  await visualizeDOMAction(action, element, actionName);
+
   const stabilization = beginActionStabilization(actionName, element);
   switch (actionName) {
     case "click":
@@ -200,6 +228,724 @@ async function executeDOMAction(action) {
     default:
       return verified(action, false, `Unsupported DOM action: ${actionName}`);
   }
+}
+
+async function visualizeDOMAction(action, element, actionName) {
+  if (globalThis.__WHISPERBUBBLE_ADAPTER_TEST__) {
+    return;
+  }
+
+  if (["wait", "observe", "screenshot", "navigate"].includes(actionName)) {
+    return;
+  }
+
+  const rect = elementRect(element, action);
+  if (!rect) {
+    return;
+  }
+
+  const actor = beginVisualSession();
+  if (!actor) {
+    return;
+  }
+
+  const reduceMotion = window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const kind = visualActionKind(actionName, element);
+  const target = targetPointForVisual(action, rect);
+  const source = visualState.actorFrame
+    ? frameCenter(visualState.actorFrame)
+    : visualState.anchor || fallbackVisualAnchor(rect);
+  const compactDestination = visualDestinationFor(kind, rect, target);
+  const finalFrame = visualActorFrameFor(kind, rect, target);
+  const root = visualOverlayRoot();
+  const wake = visualWake(source, compactDestination);
+  root.appendChild(wake.svg);
+
+  setActorKind(actor, kind);
+  const fromFrame = visualState.actorFrame || compactFrameAt(source);
+  const compactFrame = compactFrameAt(compactDestination, kind === "scroll" || kind === "drag"
+    ? { width: 34, height: 48 }
+    : { width: VISUAL_COMPACT_SIZE, height: VISUAL_COMPACT_SIZE });
+  const duration = reduceMotion ? 120 : (kind === "text" ? 760 : 620);
+  const easing = "cubic-bezier(0.2, 0, 0, 1)";
+  const frames = kind === "text"
+    ? [
+      visualActorKeyframe(fromFrame, 0.90),
+      { ...visualActorKeyframe(compactFrame, 1.04), offset: 0.58 },
+      { ...visualActorKeyframe(finalFrame, 1), offset: 1 }
+    ]
+    : [
+      visualActorKeyframe(fromFrame, 0.92),
+      { ...visualActorKeyframe(compactFrame, 1.04), offset: 0.74 },
+      { ...visualActorKeyframe(finalFrame, kind === "click" ? 0.92 : 1), offset: 0.90 },
+      visualActorKeyframe(finalFrame, 1)
+    ];
+
+  visualState.activeActorAnimation?.cancel();
+  const actorAnimation = actor.animate(frames, {
+    duration,
+    easing,
+    fill: "forwards"
+  });
+  visualState.activeActorAnimation = actorAnimation;
+
+  const wakeAnimation = wake.path.animate([
+    { opacity: 0, strokeDashoffset: `${wake.length}`, filter: "blur(11px)" },
+    { opacity: 0.56, strokeDashoffset: `${wake.length * 0.32}`, offset: 0.58 },
+    { opacity: 0.10, strokeDashoffset: "0", filter: "blur(13px)" }
+  ], {
+    duration: reduceMotion ? 90 : 620,
+    easing,
+    fill: "forwards"
+  });
+
+  let pressTimer = null;
+  if (kind === "click" || kind === "focus" || kind === "pointer") {
+    pressTimer = window.setTimeout(() => actor.classList.add("is-pressing"), reduceMotion ? 20 : 470);
+    window.setTimeout(() => actor.classList.remove("is-pressing"), reduceMotion ? 90 : 620);
+  }
+
+  await Promise.race([
+    Promise.all([
+      actorAnimation.finished.catch(() => null),
+      wakeAnimation.finished.catch(() => null)
+    ]),
+    delay(reduceMotion ? 150 : duration + 90)
+  ]);
+
+  if (pressTimer !== null) {
+    window.clearTimeout(pressTimer);
+  }
+  actor.classList.remove("is-pressing");
+  setActorFrame(finalFrame);
+  visualState.anchor = frameCenter(finalFrame);
+  wake.svg.animate([
+    { opacity: 1, transform: "translateY(0)" },
+    { opacity: 0, transform: "translateY(-6px)" }
+  ], {
+    duration: reduceMotion ? 50 : 160,
+    easing: "ease-in",
+    fill: "forwards"
+  }).finished
+    .catch(() => null)
+    .finally(() => wake.svg.remove());
+
+  await delay(reduceMotion ? 20 : 80);
+}
+
+function elementRect(element, action) {
+  if (element && typeof element.getBoundingClientRect === "function") {
+    const rect = element.getBoundingClientRect();
+    if (Number.isFinite(rect.x) &&
+      Number.isFinite(rect.y) &&
+      rect.width > 0 &&
+      rect.height > 0) {
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom
+      };
+    }
+  }
+
+  const x = Number(action.x);
+  const y = Number(action.y);
+  if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
+    return {
+      x: x - 18,
+      y: y - 18,
+      width: 36,
+      height: 36,
+      left: x - 18,
+      top: y - 18,
+      right: x + 18,
+      bottom: y + 18
+    };
+  }
+
+  return null;
+}
+
+function visualActionKind(actionName, element) {
+  if (["type", "set_value", "select"].includes(actionName)) {
+    return "text";
+  }
+  if (actionName === "focus") {
+    return isEditableElement(element) ? "text" : "focus";
+  }
+  if (["click", "double_click"].includes(actionName)) {
+    return isEditableElement(element) ? "text" : "click";
+  }
+  if (actionName === "scroll") {
+    return "scroll";
+  }
+  if (actionName === "drag") {
+    return "drag";
+  }
+  return "pointer";
+}
+
+function targetPointForVisual(action, rect) {
+  const x = Number(action.x);
+  const y = Number(action.y);
+  const viewport = visualViewportSize();
+  if (Number.isFinite(x) && Number.isFinite(y) && (x !== 0 || y !== 0)) {
+    return {
+      x: clampToVisualAxis(x, 12, viewport.width),
+      y: clampToVisualAxis(y, 12, viewport.height)
+    };
+  }
+  return {
+    x: clampToVisualAxis(rect.left + rect.width / 2, 12, viewport.width),
+    y: clampToVisualAxis(rect.top + rect.height / 2, 12, viewport.height)
+  };
+}
+
+function fallbackVisualAnchor(rect) {
+  const viewport = visualViewportSize();
+  const x = clampToVisualAxis(rect.left - 120, VISUAL_ANCHOR_FALLBACK_MARGIN, viewport.width);
+  const y = clampToVisualAxis(rect.top - 86, VISUAL_ANCHOR_FALLBACK_MARGIN, viewport.height);
+  return { x, y };
+}
+
+function visualOverlayRoot() {
+  let root = document.getElementById(VISUAL_OVERLAY_ROOT_ID);
+  if (!root) {
+    root = document.createElement("div");
+    root.id = VISUAL_OVERLAY_ROOT_ID;
+    root.setAttribute("aria-hidden", "true");
+    root.className = "wb-cu-visual-root";
+    (document.documentElement || document.body).appendChild(root);
+  }
+  return root;
+}
+
+function ensureVisualOverlayStyle() {
+  if (document.getElementById(VISUAL_OVERLAY_STYLE_ID)) {
+    return;
+  }
+
+  const style = document.createElement("style");
+  style.id = VISUAL_OVERLAY_STYLE_ID;
+  style.textContent = `
+    .wb-cu-visual-root {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      pointer-events: none;
+      contain: layout style paint;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wb-cu-visual-root,
+    .wb-cu-visual-root * {
+      box-sizing: border-box;
+      pointer-events: none;
+    }
+
+    .wb-cu-session-layer {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+    }
+
+    .wb-cu-wake {
+      position: fixed;
+      inset: 0;
+      overflow: visible;
+      will-change: opacity;
+    }
+
+    .wb-cu-glass-actor {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: ${VISUAL_COMPACT_SIZE}px;
+      height: ${VISUAL_COMPACT_SIZE}px;
+      overflow: hidden;
+      border-radius: 999px;
+      opacity: 0;
+      background: rgba(255, 255, 255, 0.080);
+      -webkit-backdrop-filter: blur(24px) saturate(1.65) contrast(1.04);
+      backdrop-filter: blur(24px) saturate(1.65) contrast(1.04);
+      box-shadow:
+        inset 0 0 0 1px rgba(255, 255, 255, 0.27),
+        inset 0 1px 1px rgba(255, 255, 255, 0.34),
+        inset 0 -14px 22px rgba(255, 255, 255, 0.045),
+        0 17px 38px rgba(0, 0, 0, 0.18),
+        0 2px 7px rgba(255, 255, 255, 0.10);
+      transform-origin: top left;
+      will-change: transform, width, height, border-radius, opacity;
+    }
+
+    .wb-cu-glass-body,
+    .wb-cu-glass-bloom,
+    .wb-cu-glass-highlight,
+    .wb-cu-glass-lens,
+    .wb-cu-text-interior,
+    .wb-cu-click-contact,
+    .wb-cu-motion-bars {
+      position: absolute;
+      inset: 0;
+    }
+
+    .wb-cu-glass-body {
+      animation: wb-cu-glass-drift 4.8s ease-in-out infinite alternate;
+      transform-origin: center;
+    }
+
+    .wb-cu-glass-bloom {
+      background:
+        radial-gradient(ellipse at 28% 21%, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0) 52%),
+        radial-gradient(ellipse at 62% 72%, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0) 46%);
+      mix-blend-mode: plus-lighter;
+    }
+
+    .wb-cu-glass-highlight {
+      left: 19%;
+      top: 18%;
+      width: min(22%, 20px);
+      height: min(8%, 7px);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.62);
+      filter: blur(0.35px);
+      transform: rotate(-28deg);
+      transform-origin: center;
+      mix-blend-mode: plus-lighter;
+    }
+
+    .wb-cu-glass-lens {
+      left: auto;
+      right: 24%;
+      top: 46%;
+      width: min(16%, 12px);
+      height: min(16%, 12px);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.30);
+      filter: blur(0.25px);
+      mix-blend-mode: plus-lighter;
+    }
+
+    .wb-cu-text-interior {
+      inset: 8px 12px;
+      opacity: 0;
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+      transition: opacity 160ms ease-out;
+    }
+
+    .wb-cu-glass-actor[data-kind="text"] .wb-cu-text-interior {
+      opacity: 1;
+    }
+
+    .wb-cu-text-caret {
+      position: absolute;
+      left: clamp(8px, 7%, 18px);
+      top: 50%;
+      width: 1.6px;
+      height: calc(100% - 16px);
+      min-height: 15px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.60);
+      filter: blur(0.15px);
+      transform: translateY(-50%);
+      animation: wb-cu-caret 620ms ease-in-out infinite alternate;
+    }
+
+    .wb-cu-text-sheen {
+      position: absolute;
+      left: 22%;
+      top: 50%;
+      width: 28%;
+      height: 12%;
+      min-height: 2px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.20), rgba(255, 255, 255, 0));
+      transform: translateY(-50%);
+      animation: wb-cu-text-sheen 1.15s cubic-bezier(0.2, 0, 0, 1) infinite;
+    }
+
+    .wb-cu-click-contact {
+      inset: 18%;
+      opacity: 0;
+      border-radius: 999px;
+      background: radial-gradient(ellipse at 50% 58%, rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0) 68%);
+      filter: blur(3px);
+      mix-blend-mode: multiply;
+      transition: opacity 110ms ease-out, transform 110ms ease-out;
+      transform: translateY(3px) scale(0.62);
+    }
+
+    .wb-cu-glass-actor.is-pressing .wb-cu-click-contact {
+      opacity: 1;
+      transform: translateY(4px) scale(1);
+    }
+
+    .wb-cu-motion-bars {
+      display: grid;
+      place-items: center;
+      gap: 5px;
+      opacity: 0;
+      transition: opacity 160ms ease-out;
+    }
+
+    .wb-cu-glass-actor[data-kind="scroll"] .wb-cu-motion-bars,
+    .wb-cu-glass-actor[data-kind="drag"] .wb-cu-motion-bars {
+      opacity: 1;
+    }
+
+    .wb-cu-motion-bars span {
+      display: block;
+      width: 2px;
+      height: 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.46);
+      filter: blur(0.15px);
+    }
+
+    .wb-cu-glass-actor[data-kind="drag"] .wb-cu-motion-bars {
+      transform: rotate(-32deg);
+    }
+
+    @keyframes wb-cu-caret {
+      from { opacity: 0.28; }
+      to { opacity: 1; }
+    }
+
+    @keyframes wb-cu-glass-drift {
+      from { transform: translate3d(-2px, -3px, 0) scale(1.012); }
+      to { transform: translate3d(3px, 2px, 0) scale(0.992); }
+    }
+
+    @keyframes wb-cu-text-sheen {
+      from { transform: translate(-28%, -50%); opacity: 0; }
+      38% { opacity: 1; }
+      to { transform: translate(185%, -50%); opacity: 0; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .wb-cu-glass-body,
+      .wb-cu-text-caret,
+      .wb-cu-text-sheen {
+        animation-duration: 1ms;
+      }
+    }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+}
+
+function beginVisualSession() {
+  if (globalThis.__WHISPERBUBBLE_ADAPTER_TEST__) {
+    return null;
+  }
+
+  ensureVisualOverlayStyle();
+  const root = visualOverlayRoot();
+  let created = false;
+  if (!visualState.sessionLayer || !visualState.actor || !visualState.sessionLayer.isConnected) {
+    const layer = document.createElement("div");
+    layer.className = "wb-cu-session-layer";
+    const actor = visualGlassActor();
+    layer.appendChild(actor);
+    root.appendChild(layer);
+    visualState.sessionLayer = layer;
+    visualState.actor = actor;
+    created = true;
+  }
+
+  const anchor = visualState.anchor || initialVisualAnchor();
+  if (!visualState.actorFrame) {
+    setActorFrame(compactFrameAt(anchor), { opacity: 0.96 });
+  }
+  if (created) {
+    visualState.actor.animate([
+      { opacity: 0, filter: "blur(3px)" },
+      { opacity: 0.96, filter: "blur(0)" }
+    ], {
+      duration: 180,
+      easing: "cubic-bezier(0.2, 0, 0, 1)",
+      fill: "forwards"
+    }).finished.catch(() => null);
+  } else {
+    visualState.actor.style.opacity = "0.96";
+    visualState.actor.style.filter = "blur(0)";
+  }
+  visualState.anchor = frameCenter(visualState.actorFrame);
+  return visualState.actor;
+}
+
+function endVisualSession() {
+  visualState.activeActorAnimation?.cancel();
+  visualState.activeActorAnimation = null;
+  const layer = visualState.sessionLayer;
+  if (!layer) {
+    visualState.anchor = null;
+    visualState.actorFrame = null;
+    return;
+  }
+
+  layer.animate([
+    { opacity: 1, transform: "translateY(0)", filter: "blur(0)" },
+    { opacity: 0, transform: "translateY(-8px)", filter: "blur(4px)" }
+  ], {
+    duration: 160,
+    easing: "ease-in",
+    fill: "forwards"
+  }).finished
+    .catch(() => null)
+    .finally(() => {
+      if (visualState.sessionLayer === layer) {
+        layer.remove();
+        visualState.sessionLayer = null;
+        visualState.actor = null;
+        visualState.actorFrame = null;
+        visualState.anchor = null;
+      }
+    });
+}
+
+function visualGlassActor() {
+  const actor = document.createElement("div");
+  actor.className = "wb-cu-glass-actor";
+  actor.dataset.kind = "pointer";
+
+  const body = document.createElement("div");
+  body.className = "wb-cu-glass-body";
+
+  const bloom = document.createElement("div");
+  bloom.className = "wb-cu-glass-bloom";
+  const highlight = document.createElement("div");
+  highlight.className = "wb-cu-glass-highlight";
+  const lens = document.createElement("div");
+  lens.className = "wb-cu-glass-lens";
+
+  const textInterior = document.createElement("div");
+  textInterior.className = "wb-cu-text-interior";
+  const caret = document.createElement("span");
+  caret.className = "wb-cu-text-caret";
+  const sheen = document.createElement("span");
+  sheen.className = "wb-cu-text-sheen";
+  textInterior.append(caret, sheen);
+
+  const contact = document.createElement("div");
+  contact.className = "wb-cu-click-contact";
+
+  const motion = document.createElement("div");
+  motion.className = "wb-cu-motion-bars";
+  motion.append(document.createElement("span"), document.createElement("span"));
+
+  body.append(bloom, highlight, lens, textInterior, contact, motion);
+  actor.appendChild(body);
+  return actor;
+}
+
+function initialVisualAnchor() {
+  const viewport = visualViewportSize();
+  const active = document.activeElement;
+  if (active && typeof active.getBoundingClientRect === "function" && active !== document.body) {
+    const rect = active.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && isInViewport(rect)) {
+      return {
+        x: clampToVisualAxis(rect.left + rect.width / 2, 32, viewport.width),
+        y: clampToVisualAxis(rect.top + rect.height / 2, 32, viewport.height)
+      };
+    }
+  }
+
+  return {
+    x: clampToVisualAxis(viewport.width - 88, 42, viewport.width),
+    y: clampToVisualAxis(86, 42, viewport.height)
+  };
+}
+
+function setActorKind(actor, kind) {
+  actor.dataset.kind = kind;
+}
+
+function setActorFrame(frame, options = {}) {
+  const boundedFrame = boundedVisualFrame(frame);
+  const actor = visualState.actor;
+  if (!actor) {
+    visualState.actorFrame = boundedFrame;
+    return;
+  }
+
+  visualState.actorFrame = boundedFrame;
+  actor.style.width = `${boundedFrame.width}px`;
+  actor.style.height = `${boundedFrame.height}px`;
+  actor.style.borderRadius = `${boundedFrame.radius}px`;
+  actor.style.transform = `translate(${boundedFrame.left}px, ${boundedFrame.top}px) scale(${positiveNumber(options.scale, 1)})`;
+  actor.style.opacity = `${options.opacity ?? 0.96}`;
+}
+
+function visualActorKeyframe(frame, scale = 1) {
+  const boundedFrame = boundedVisualFrame(frame);
+  return {
+    width: `${boundedFrame.width}px`,
+    height: `${boundedFrame.height}px`,
+    borderRadius: `${boundedFrame.radius}px`,
+    opacity: 0.96,
+    transform: `translate(${boundedFrame.left}px, ${boundedFrame.top}px) scale(${positiveNumber(scale, 1)})`
+  };
+}
+
+function compactFrameAt(point, size = { width: VISUAL_COMPACT_SIZE, height: VISUAL_COMPACT_SIZE }) {
+  return boundedVisualFrame({
+    left: point.x - size.width / 2,
+    top: point.y - size.height / 2,
+    width: size.width,
+    height: size.height,
+    radius: Math.min(size.width, size.height) / 2
+  });
+}
+
+function visualDestinationFor(kind, rect, target) {
+  const viewport = visualViewportSize();
+  if (kind === "text") {
+    return {
+      x: clampToVisualAxis(rect.left + rect.width / 2, 24, viewport.width),
+      y: clampToVisualAxis(rect.top + rect.height / 2, 24, viewport.height)
+    };
+  }
+
+  if (kind === "scroll" || kind === "drag") {
+    return {
+      x: clampToVisualAxis(target.x, 24, viewport.width),
+      y: clampToVisualAxis(target.y - 6, 24, viewport.height)
+    };
+  }
+
+  return {
+    x: clampToVisualAxis(target.x, 24, viewport.width),
+    y: clampToVisualAxis(target.y, 24, viewport.height)
+  };
+}
+
+function visualActorFrameFor(kind, rect, target) {
+  if (kind === "text") {
+    const width = Math.max(rect.width + 20, 54);
+    const height = Math.max(rect.height + 16, 38);
+    return boundedVisualFrame({
+      left: rect.left + rect.width / 2 - width / 2,
+      top: rect.top + rect.height / 2 - height / 2,
+      width,
+      height,
+      radius: Math.min(Math.max(height / 2, 16), 28)
+    });
+  }
+
+  if (kind === "scroll" || kind === "drag") {
+    return compactFrameAt(target, { width: 34, height: 48 });
+  }
+
+  return compactFrameAt(target);
+}
+
+function boundedVisualFrame(frame) {
+  const viewport = visualViewportSize();
+  const requestedWidth = positiveNumber(frame.width, VISUAL_COMPACT_SIZE);
+  const requestedHeight = positiveNumber(frame.height, VISUAL_COMPACT_SIZE);
+  const maxWidth = Math.max(1, viewport.width - VISUAL_FRAME_INSET * 2);
+  const maxHeight = Math.max(1, viewport.height - VISUAL_FRAME_INSET * 2);
+  const width = Math.min(requestedWidth, maxWidth);
+  const height = Math.min(requestedHeight, maxHeight);
+  const maxRadius = Math.max(1, Math.min(width, height) / 2);
+  const radius = Math.min(positiveNumber(frame.radius, maxRadius), maxRadius);
+  const centerX = finiteNumber(frame.left, 0) + requestedWidth / 2;
+  const centerY = finiteNumber(frame.top, 0) + requestedHeight / 2;
+  return {
+    left: clampToVisualAxis(centerX, VISUAL_FRAME_INSET + width / 2, viewport.width) - width / 2,
+    top: clampToVisualAxis(centerY, VISUAL_FRAME_INSET + height / 2, viewport.height) - height / 2,
+    width,
+    height,
+    radius
+  };
+}
+
+function frameCenter(frame) {
+  return {
+    x: frame.left + frame.width / 2,
+    y: frame.top + frame.height / 2
+  };
+}
+
+function visualWake(source, target) {
+  const viewport = visualViewportSize();
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("wb-cu-wake");
+  svg.setAttribute("width", "100vw");
+  svg.setAttribute("height", "100vh");
+  svg.setAttribute("viewBox", `0 0 ${viewport.width} ${viewport.height}`);
+
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  const distanceValue = distance(source, target);
+  const side = target.x >= source.x ? 1 : -1;
+  const control = {
+    x: (source.x + target.x) / 2 + side * Math.min(Math.max(distanceValue * 0.08, 18), 76),
+    y: Math.min(source.y, target.y) - Math.min(Math.max(distanceValue * 0.18, 42), 128)
+  };
+  path.setAttribute("d", `M ${source.x} ${source.y} Q ${control.x} ${control.y} ${target.x} ${target.y}`);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "rgba(255, 255, 255, 0.18)");
+  path.setAttribute("stroke-width", "14");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("opacity", "0");
+  svg.appendChild(path);
+
+  const length = Math.max(1, path.getTotalLength ? path.getTotalLength() : distance(source, target));
+  path.style.strokeDasharray = String(length);
+  path.style.strokeDashoffset = String(length);
+  return { svg, path, length };
+}
+
+function distance(left, right) {
+  return Math.hypot(left.x - right.x, left.y - right.y);
+}
+
+function visualViewportSize() {
+  return {
+    width: Math.max(positiveNumber(window.innerWidth, 0), VISUAL_MIN_VIEWPORT_SIZE),
+    height: Math.max(positiveNumber(window.innerHeight, 0), VISUAL_MIN_VIEWPORT_SIZE)
+  };
+}
+
+function positiveNumber(value, fallback) {
+  const number = Number(value);
+  if (Number.isFinite(number) && number > 0) {
+    return number;
+  }
+  return fallback;
+}
+
+function finiteNumber(value, fallback) {
+  const number = Number(value);
+  if (Number.isFinite(number)) {
+    return number;
+  }
+  return fallback;
+}
+
+function clampToVisualAxis(value, requestedMargin, axisLength) {
+  const axis = positiveNumber(axisLength, VISUAL_MIN_VIEWPORT_SIZE);
+  const margin = Math.min(
+    Math.max(0, positiveNumber(requestedMargin, 0)),
+    Math.max(0, axis / 2)
+  );
+  const min = margin;
+  const max = Math.max(min, axis - margin);
+  return clamp(finiteNumber(value, min), min, max);
+}
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
 }
 
 function snapshotNode(element) {
@@ -706,13 +1452,15 @@ function cssEscape(value) {
 
 if (globalThis.__WHISPERBUBBLE_ADAPTER_TEST__) {
   globalThis.__whisperBubbleDOMAdapterTestAPI = {
+    boundedVisualFrame,
     collectDOMSnapshot,
     executeDOMActions,
     executeDOMAction,
     findTarget,
     labelFor,
     snapshotNode,
-    stableKeyFor
+    stableKeyFor,
+    visualActorKeyframe
   };
 }
 })();
