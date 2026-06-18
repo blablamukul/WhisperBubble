@@ -16,6 +16,10 @@ const INTERACTIVE_SELECTOR = [
 ].join(",");
 
 const MAX_SNAPSHOT_NODES = 240;
+const MAX_PAGE_CONTENT_CHARS = 7000;
+const MAX_PAGE_CONTENT_BLOCKS = 90;
+const READABLE_BLOCK_SELECTOR = "h1, h2, h3, h4, p, li, blockquote, figcaption";
+const READABLE_FALLBACK_SELECTOR = "section, div, span";
 const ACTION_STABILIZATION = {
   click: { minimumMs: 360, quietMs: 120, timeoutMs: 1600, loadingGraceMs: 900 },
   double_click: { minimumMs: 360, quietMs: 120, timeoutMs: 1600, loadingGraceMs: 900 },
@@ -98,8 +102,162 @@ function collectDOMSnapshot() {
       }
     },
     nodes,
-    visible_text: visibleTextSnippets(nodes)
+    visible_text: visibleTextSnippets(nodes),
+    page_content: readablePageContent()
   };
+}
+
+function readablePageContent() {
+  const root = bestReadableRoot();
+  const blocks = readableTextBlocks(root)
+    .map((block) => normalizeText(block))
+    .filter(Boolean);
+  const uniqueBlocks = [];
+  const seen = new Set();
+  for (const block of blocks) {
+    const key = block.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueBlocks.push(block);
+    if (uniqueBlocks.length >= MAX_PAGE_CONTENT_BLOCKS) break;
+  }
+
+  const text = truncateAtBoundary(uniqueBlocks.join("\n\n"), MAX_PAGE_CONTENT_CHARS);
+  const rawText = normalizeText(elementText(root));
+  return {
+    title: readableTitle(root),
+    text,
+    block_count: uniqueBlocks.length,
+    char_count: rawText.length,
+    truncated: rawText.length > text.length,
+    source: root ? rootDescriptor(root) : ""
+  };
+}
+
+function bestReadableRoot() {
+  const candidates = [
+    ...Array.from(document.querySelectorAll("article, main, [role='main'], [itemprop='articleBody']")),
+    document.body
+  ].filter(Boolean);
+
+  let best = document.body;
+  let bestScore = -Infinity;
+  for (const candidate of candidates) {
+    const score = readableRootScore(candidate);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function readableRootScore(element) {
+  const text = normalizeText(elementText(element));
+  if (!text) return -Infinity;
+  const paragraphs = element.querySelectorAll("p, li, blockquote").length;
+  const headings = element.querySelectorAll("h1, h2, h3").length;
+  const controls = element.querySelectorAll(INTERACTIVE_SELECTOR).length;
+  const tag = element.tagName.toLowerCase();
+  const role = roleFor(element).toLowerCase();
+  let score = Math.min(text.length, MAX_PAGE_CONTENT_CHARS) + paragraphs * 180 + headings * 120 - controls * 22;
+  if (tag === "article") score += 900;
+  if (tag === "main" || role === "main") score += 650;
+  if (element.getAttribute("itemprop") === "articleBody") score += 900;
+  return score;
+}
+
+function readableTextBlocks(root) {
+  if (!root) return [];
+  const elements = Array.from(root.querySelectorAll(READABLE_BLOCK_SELECTOR))
+    .filter(isReadableTextElement);
+  const blocks = elements.map(elementText).filter(Boolean);
+  const fallbackBlocks = fallbackReadableTextBlocks(root, elements);
+  if (blocks.length > 0 || fallbackBlocks.length > 0) {
+    return blocks.concat(fallbackBlocks);
+  }
+  return [elementText(root)];
+}
+
+function isReadableTextElement(element) {
+  if (!element || !isRendered(element)) return false;
+  if (element.closest("nav, header, footer, aside, form, button, select, textarea")) return false;
+  const text = normalizeText(elementText(element));
+  if (text.length < 24 && !/^h[1-3]$/i.test(element.tagName)) return false;
+  return true;
+}
+
+function fallbackReadableTextBlocks(root, primaryElements) {
+  const primaryTexts = new Set(primaryElements.map((element) => normalizeText(elementText(element)).toLowerCase()));
+  return Array.from(root.querySelectorAll(READABLE_FALLBACK_SELECTOR))
+    .filter((element) => isFallbackReadableTextElement(element, primaryTexts))
+    .map(elementText)
+    .filter(Boolean);
+}
+
+function isFallbackReadableTextElement(element, primaryTexts) {
+  if (!isReadableTextElement(element)) return false;
+  if (element.querySelectorAll(READABLE_BLOCK_SELECTOR).length > 0) return false;
+
+  const text = normalizeText(elementText(element));
+  if (text.length < 48 || text.length > 900) return false;
+  if (primaryTexts.has(text.toLowerCase())) return false;
+
+  const childText = Array.from(element.children || [])
+    .map((child) => normalizeText(elementText(child)))
+    .filter(Boolean)
+    .join(" ");
+  if (childText.length > 0 && childText.length >= text.length * 0.9) {
+    return false;
+  }
+
+  return /[.!?;:—-]/.test(text) || text.split(/\s+/).length >= 8;
+}
+
+function readableTitle(root) {
+  const heading = root?.querySelectorAll ? root.querySelectorAll("h1")[0] : null;
+  return normalizeText(elementText(heading) || document.title || "");
+}
+
+function rootDescriptor(root) {
+  const tag = root.tagName.toLowerCase();
+  const role = root.getAttribute("role");
+  const itemprop = root.getAttribute("itemprop");
+  return [tag, role ? `role=${role}` : "", itemprop ? `itemprop=${itemprop}` : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function normalizeText(value) {
+  return String(value || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/\s*\n\s*/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function elementText(element) {
+  if (!element) return "";
+  const ownText = element.innerText || element.textContent || "";
+  if (ownText) return ownText;
+  if (!element.children) return "";
+  return Array.from(element.children)
+    .map(elementText)
+    .filter(Boolean)
+    .join("\n");
+}
+
+function truncateAtBoundary(value, limit) {
+  if (value.length <= limit) return value;
+  const prefix = value.slice(0, limit);
+  const boundary = Math.max(
+    prefix.lastIndexOf("\n\n"),
+    prefix.lastIndexOf(". "),
+    prefix.lastIndexOf("! "),
+    prefix.lastIndexOf("? ")
+  );
+  return prefix.slice(0, boundary > limit * 0.72 ? boundary + 1 : limit).trim();
 }
 
 function prioritizedSnapshotElements(elements) {
@@ -1257,6 +1415,11 @@ function isVisible(element) {
     style.visibility !== "hidden" &&
     style.display !== "none" &&
     style.pointerEvents !== "none";
+}
+
+function isRendered(element) {
+  const style = getComputedStyle(element);
+  return style.visibility !== "hidden" && style.display !== "none";
 }
 
 function isEditableElement(element) {

@@ -161,7 +161,8 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
         BubbleLayout.metrics(
             transcript: model.previewTranscript,
             mode: model.mode,
-            resultLayoutUnits: model.computerUseResult?.layoutUnits ?? 0
+            resultLayoutUnits: model.computerUseResult?.layoutUnits ?? 0,
+            resultDisplaySize: model.computerUseResult?.displaySpec?.size
         )
     }
 

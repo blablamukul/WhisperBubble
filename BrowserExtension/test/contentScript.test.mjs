@@ -331,6 +331,55 @@ test("collectDOMSnapshot prioritizes visible dialog fields over earlier page noi
   assert.ok(snapshot.nodes.some((node) => node.stable_key === "div:Message Body"));
 });
 
+test("collectDOMSnapshot includes bounded readable page content", async () => {
+  const document = new FakeDocument();
+  document.title = "A Detailed Research Article";
+  const nav = new FakeElement("nav", {}, { innerText: "Home Pricing Sign in" });
+  const article = new FakeElement("article");
+  const title = new FakeElement("h1", {}, { innerText: "A Detailed Research Article" });
+  const intro = new FakeElement("p", {}, {
+    innerText: "This article explains how a general page-content extractor should collect readable prose from the current page."
+  });
+  const detail = new FakeElement("p", {}, {
+    innerText: "The extractor should prefer semantic roots, preserve paragraphs, and avoid relying only on interactive controls."
+  });
+  article.append(title, intro, detail);
+  document.body.append(nav, article);
+
+  const adapter = await loadAdapter(document);
+  const snapshot = adapter.collectDOMSnapshot();
+
+  assert.equal(snapshot.page_content.title, "A Detailed Research Article");
+  assert.match(snapshot.page_content.source, /^article/);
+  assert.match(snapshot.page_content.text, /general page-content extractor/);
+  assert.match(snapshot.page_content.text, /avoid relying only on interactive controls/);
+  assert.equal(snapshot.page_content.truncated, false);
+});
+
+test("collectDOMSnapshot extracts readable visual text blocks without paragraph tags", async () => {
+  const document = new FakeDocument();
+  document.title = "Visual Article";
+  const article = new FakeElement("article");
+  const section = new FakeElement("section");
+  const title = new FakeElement("h1", {}, { innerText: "Visual Article" });
+  const first = new FakeElement("span", {}, {
+    innerText: "Modern pages sometimes render substantial article prose in styled spans instead of paragraph tags."
+  });
+  const second = new FakeElement("div", {}, {
+    innerText: "The extractor should still preserve these readable text blocks for summarization without a domain-specific rule."
+  });
+  section.append(title, first, second);
+  article.append(section);
+  document.body.append(article);
+
+  const adapter = await loadAdapter(document);
+  const snapshot = adapter.collectDOMSnapshot();
+
+  assert.match(snapshot.page_content.text, /styled spans instead of paragraph tags/);
+  assert.match(snapshot.page_content.text, /without a domain-specific rule/);
+  assert.equal(snapshot.page_content.source, "article");
+});
+
 test("executeDOMActions updates values, select fields, and checkbox state with DOM events", async () => {
   const { document, nameInput, newsletter, country } = fixtureDocument();
   const adapter = await loadAdapter(document);

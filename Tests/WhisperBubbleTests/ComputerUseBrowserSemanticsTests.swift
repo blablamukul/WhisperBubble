@@ -44,6 +44,36 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertTrue(observation.visibleText.contains("New Message"))
     }
 
+    func testDOMSnapshotNormalizerCarriesReadablePageContent() throws {
+        let snapshot = BrowserDOMSnapshot(
+            page: Self.page(url: "https://example.test/article"),
+            nodes: [],
+            visibleText: ["Navigation"],
+            pageContent: ComputerUseWebPageContent(
+                title: "A Detailed Research Article",
+                text: "This article explains a general page-content extraction path for current-page summarization.",
+                blockCount: 2,
+                characterCount: 96,
+                isTruncated: false,
+                source: "article"
+            )
+        )
+
+        let observation = BrowserDOMSnapshotNormalizer.normalize(
+            snapshot,
+            idRegistry: ComputerUseElementIDRegistry(),
+            fullAccess: true
+        )
+
+        XCTAssertEqual(observation.pageContent?.title, "A Detailed Research Article")
+        let webDictionary = observation.dictionaryValue()["page_content"] as? [String: Any]
+        XCTAssertEqual(webDictionary?["source"] as? String, "article")
+        XCTAssertTrue(observation.visibleText.contains("A Detailed Research Article"))
+        XCTAssertFalse(observation.visibleText.contains {
+            $0.contains("general page-content extraction path")
+        })
+    }
+
     func testAccessibleNamePriorityUsesARIAThenLabelThenPlaceholder() {
         let ariaNode = BrowserDOMNodeSnapshot(
             ariaLabel: "Search mail",

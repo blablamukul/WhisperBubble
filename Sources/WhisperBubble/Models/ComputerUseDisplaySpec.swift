@@ -12,16 +12,30 @@ enum ComputerUseDisplayTone: String, Codable, Equatable, CaseIterable {
     case sport
 }
 
+enum ComputerUseDisplaySize: String, Codable, Equatable, CaseIterable {
+    case compact
+    case standard
+    case large
+}
+
 enum ComputerUseDisplayBlockType: String, Codable, Equatable, CaseIterable {
     case text
+    case hero
     case heroMetric = "hero_metric"
     case metricGrid = "metric_grid"
     case keyValueList = "key_value_list"
+    case detailList = "detail_list"
+    case rankedList = "ranked_list"
+    case comparisonList = "comparison_list"
     case scoreline
     case bullets
     case table
+    case timeline
+    case callout
     case quote
     case statusPill = "status_pill"
+    case sourceNote = "source_note"
+    case section
 }
 
 struct ComputerUseDisplayItem: Equatable, Codable {
@@ -29,9 +43,21 @@ struct ComputerUseDisplayItem: Equatable, Codable {
     let value: String
     let detail: String
     let tone: ComputerUseDisplayTone
+    let title: String
+    let subtitle: String
+    let caption: String
+    let rank: String
+    let badges: [String]
 
     var isEmpty: Bool {
-        label.isEmpty && value.isEmpty && detail.isEmpty
+        label.isEmpty
+            && value.isEmpty
+            && detail.isEmpty
+            && title.isEmpty
+            && subtitle.isEmpty
+            && caption.isEmpty
+            && rank.isEmpty
+            && badges.isEmpty
     }
 
     func dictionaryValue() -> [String: Any] {
@@ -39,16 +65,26 @@ struct ComputerUseDisplayItem: Equatable, Codable {
             "label": label,
             "value": value,
             "detail": detail,
-            "tone": tone.rawValue
+            "tone": tone.rawValue,
+            "title": title,
+            "subtitle": subtitle,
+            "caption": caption,
+            "rank": rank,
+            "badges": badges
         ]
     }
 
-    static func fromJSON(_ object: [String: Any]) -> ComputerUseDisplayItem? {
+    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ComputerUseDisplayItem? {
         let item = ComputerUseDisplayItem(
             label: DisplaySpecSanitizer.string(object["label"], maxLength: 48),
-            value: DisplaySpecSanitizer.string(object["value"], maxLength: 96),
-            detail: DisplaySpecSanitizer.string(object["detail"], maxLength: 120),
-            tone: DisplaySpecSanitizer.tone(object["tone"])
+            value: DisplaySpecSanitizer.string(object["value"], maxLength: version >= 2 ? 140 : 96),
+            detail: DisplaySpecSanitizer.string(object["detail"], maxLength: version >= 2 ? 220 : 120),
+            tone: DisplaySpecSanitizer.tone(object["tone"]),
+            title: DisplaySpecSanitizer.string(object["title"], maxLength: 96),
+            subtitle: DisplaySpecSanitizer.string(object["subtitle"], maxLength: 160),
+            caption: DisplaySpecSanitizer.string(object["caption"], maxLength: 120),
+            rank: DisplaySpecSanitizer.string(object["rank"], maxLength: 12),
+            badges: DisplaySpecSanitizer.stringArray(object["badges"], maxItems: 4, maxLength: 28)
         )
         return item.isEmpty ? nil : item
     }
@@ -75,15 +111,17 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
         switch type {
         case .text, .quote:
             return !text.isEmpty || !title.isEmpty
-        case .heroMetric:
+        case .hero, .heroMetric:
             return !value.isEmpty
-        case .metricGrid, .keyValueList, .bullets:
+        case .metricGrid, .keyValueList, .detailList, .rankedList, .comparisonList, .bullets, .timeline:
             return !items.isEmpty
         case .scoreline:
             return !home.isEmpty || !away.isEmpty || !homeScore.isEmpty || !awayScore.isEmpty
         case .table:
             return !headers.isEmpty && !rows.isEmpty
-        case .statusPill:
+        case .callout, .section:
+            return !title.isEmpty || !text.isEmpty || !items.isEmpty
+        case .statusPill, .sourceNote:
             return !status.isEmpty || !value.isEmpty || !text.isEmpty
         }
     }
@@ -92,22 +130,34 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
         switch type {
         case .text:
             return max(2, min(5, (text.count / 72) + 2))
+        case .hero:
+            return 8
         case .heroMetric:
-            return 4
+            return 5
         case .metricGrid:
             return 2 + Int(ceil(Double(min(items.count, 6)) / 2.0)) * 2
-        case .keyValueList:
-            return 1 + min(items.count, 5) * 2
+        case .keyValueList, .detailList:
+            return 2 + min(items.count, 7) * 2
+        case .rankedList:
+            return 3 + min(items.count, 8) * 4
+        case .comparisonList:
+            return 3 + min(items.count, 8) * 3
         case .scoreline:
             return 5
         case .bullets:
             return 1 + min(items.count, 5) * 2
         case .table:
-            return 3 + min(rows.count, 3) * 2
+            return 4 + min(rows.count, 6) * 3
+        case .timeline:
+            return 3 + min(items.count, 6) * 3
+        case .callout:
+            return max(3, min(6, (text.count / 90) + 3))
         case .quote:
             return max(2, min(5, (text.count / 68) + 2))
-        case .statusPill:
+        case .statusPill, .sourceNote:
             return 2
+        case .section:
+            return max(3, min(8, (text.count / 100) + 3 + items.count))
         }
     }
 
@@ -131,16 +181,28 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
         ]
     }
 
-    static func fromJSON(_ object: [String: Any]) -> ComputerUseDisplayBlock? {
+    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ComputerUseDisplayBlock? {
         guard let type = DisplaySpecSanitizer.blockType(object["type"]) else {
             return nil
         }
 
+        let headers = DisplaySpecSanitizer.stringArray(
+            object["headers"],
+            maxItems: version >= 2 ? 5 : 4,
+            maxLength: version >= 2 ? 56 : 40
+        )
+        let rows = DisplaySpecSanitizer.rows(
+            object["rows"],
+            maxRows: version >= 2 ? 8 : 4,
+            maxColumns: version >= 2 ? 5 : 4,
+            maxLength: version >= 2 ? 140 : 64
+        )
+
         let block = ComputerUseDisplayBlock(
             type: type,
             title: DisplaySpecSanitizer.string(object["title"], maxLength: 72),
-            text: DisplaySpecSanitizer.string(object["text"], maxLength: 420, preservesNewlines: true),
-            value: DisplaySpecSanitizer.string(object["value"], maxLength: 96),
+            text: DisplaySpecSanitizer.string(object["text"], maxLength: version >= 2 ? 900 : 420, preservesNewlines: true),
+            value: DisplaySpecSanitizer.string(object["value"], maxLength: version >= 2 ? 140 : 96),
             label: DisplaySpecSanitizer.string(object["label"], maxLength: 80),
             caption: DisplaySpecSanitizer.string(object["caption"], maxLength: 120),
             status: DisplaySpecSanitizer.string(object["status"], maxLength: 64),
@@ -149,9 +211,9 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
             away: DisplaySpecSanitizer.string(object["away"], maxLength: 64),
             awayScore: DisplaySpecSanitizer.string(object["away_score"], maxLength: 16),
             tone: DisplaySpecSanitizer.tone(object["tone"]),
-            items: DisplaySpecSanitizer.items(object["items"]),
-            headers: DisplaySpecSanitizer.stringArray(object["headers"], maxItems: 4, maxLength: 40),
-            rows: DisplaySpecSanitizer.rows(object["rows"], maxRows: 4, maxColumns: 4, maxLength: 64)
+            items: DisplaySpecSanitizer.items(object["items"], maxItems: version >= 2 ? 12 : 8, version: version),
+            headers: headers,
+            rows: DisplaySpecSanitizer.deduplicatedHeaderRows(headers: headers, rows: rows)
         )
         return block.isRenderable ? block : nil
     }
@@ -163,14 +225,41 @@ struct ComputerUseDisplaySpec: Equatable, Codable {
     let title: String
     let subtitle: String
     let tone: ComputerUseDisplayTone
+    let size: ComputerUseDisplaySize
+    let source: String
+    let timestamp: String
     let blocks: [ComputerUseDisplayBlock]
 
     var isRenderable: Bool {
-        version == 1 && surface == "result_card" && !blocks.isEmpty
+        switch version {
+        case 1:
+            return surface == "result_card" && !blocks.isEmpty
+        case 2:
+            return ["result_card", "result_dashboard"].contains(surface) && !blocks.isEmpty
+        default:
+            return false
+        }
+    }
+
+    var isDashboard: Bool {
+        version >= 2 || surface == "result_dashboard" || size != .compact
     }
 
     var layoutUnits: Int {
-        blocks.reduce(2) { $0 + $1.layoutUnits }
+        let blockUnits = blocks.reduce(0) { $0 + $1.layoutUnits }
+        if isDashboard {
+            let sizeBonus: Int
+            switch size {
+            case .compact:
+                sizeBonus = 6
+            case .standard:
+                sizeBonus = 10
+            case .large:
+                sizeBonus = 14
+            }
+            return sizeBonus + blockUnits
+        }
+        return blocks.reduce(2) { $0 + $1.layoutUnits }
     }
 
     var copyText: String {
@@ -180,6 +269,12 @@ struct ComputerUseDisplaySpec: Equatable, Codable {
         }
         if !subtitle.isEmpty {
             lines.append(subtitle)
+        }
+        if !source.isEmpty {
+            lines.append("Source: \(source)")
+        }
+        if !timestamp.isEmpty {
+            lines.append("Updated: \(timestamp)")
         }
 
         for block in blocks {
@@ -198,23 +293,30 @@ struct ComputerUseDisplaySpec: Equatable, Codable {
             "title": title,
             "subtitle": subtitle,
             "tone": tone.rawValue,
+            "size": size.rawValue,
+            "source": source,
+            "timestamp": timestamp,
             "blocks": blocks.map { $0.dictionaryValue() }
         ]
     }
 
     static func fromJSON(_ object: [String: Any]) -> ComputerUseDisplaySpec? {
-        let version = DisplaySpecSanitizer.int(object["version"])
+        let rawVersion = DisplaySpecSanitizer.int(object["version"])
+        let version = rawVersion == 0 ? 1 : rawVersion
         let surface = DisplaySpecSanitizer.string(object["surface"], maxLength: 32)
         let blocks = ((object["blocks"] as? [[String: Any]]) ?? [])
-            .prefix(6)
-            .compactMap(ComputerUseDisplayBlock.fromJSON)
+            .prefix(version >= 2 ? 10 : 6)
+            .compactMap { ComputerUseDisplayBlock.fromJSON($0, version: version) }
 
         let spec = ComputerUseDisplaySpec(
-            version: version == 0 ? 1 : version,
+            version: version,
             surface: surface.isEmpty ? "result_card" : surface,
             title: DisplaySpecSanitizer.string(object["title"], maxLength: 72),
             subtitle: DisplaySpecSanitizer.string(object["subtitle"], maxLength: 96),
             tone: DisplaySpecSanitizer.tone(object["tone"]),
+            size: DisplaySpecSanitizer.displaySize(object["size"], version: version),
+            source: DisplaySpecSanitizer.string(object["source"], maxLength: 80),
+            timestamp: DisplaySpecSanitizer.string(object["timestamp"], maxLength: 64),
             blocks: blocks
         )
 
@@ -227,15 +329,23 @@ private extension ComputerUseDisplayBlock {
         switch type {
         case .text, .quote:
             return [title, text]
-        case .heroMetric:
+        case .hero, .heroMetric:
             let line = [value, label, caption]
                 .filter { !$0.isEmpty }
                 .joined(separator: " - ")
             return [title, line]
-        case .metricGrid, .keyValueList:
+        case .metricGrid, .keyValueList, .detailList:
             return [title] + items.map { item in
-                item.label.isEmpty ? item.value : "\(item.label): \(item.value)"
+                item.copyLine
             }
+        case .rankedList, .comparisonList, .timeline:
+            return [title] + items.map(\.copyLine)
+        case .section:
+            return [title, text] + items.map(\.copyLine)
+        case .callout:
+            return [title, text]
+        case .sourceNote:
+            return [title, text.isEmpty ? value : text]
         case .scoreline:
             let score = "\(home) \(homeScore)-\(awayScore) \(away)"
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -249,6 +359,41 @@ private extension ComputerUseDisplayBlock {
         case .statusPill:
             return [title, status.isEmpty ? value : status, text]
         }
+    }
+}
+
+private extension ComputerUseDisplayItem {
+    var copyLine: String {
+        let primary = title.nilIfBlank ?? label.nilIfBlank ?? value.nilIfBlank ?? detail
+        var secondaryParts = [String]()
+        if let subtitle = subtitle.nilIfBlank {
+            secondaryParts.append(subtitle)
+        }
+        if let value = value.nilIfBlank, value != primary {
+            secondaryParts.append(value)
+        }
+        if let detail = detail.nilIfBlank {
+            secondaryParts.append(detail)
+        }
+        if let caption = caption.nilIfBlank {
+            secondaryParts.append(caption)
+        }
+        if !badges.isEmpty {
+            secondaryParts.append(badges.joined(separator: ", "))
+        }
+
+        let body = secondaryParts.isEmpty
+            ? primary
+            : "\(primary) - \(secondaryParts.joined(separator: " - "))"
+
+        return rank.nilIfBlank.map { "\($0). \(body)" } ?? body
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let cleaned = trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 }
 
@@ -307,6 +452,17 @@ private enum DisplaySpecSanitizer {
         ) ?? .neutral
     }
 
+    static func displaySize(_ value: Any?, version: Int) -> ComputerUseDisplaySize {
+        guard let raw = value as? String else {
+            return version >= 2 ? .standard : .compact
+        }
+        return ComputerUseDisplaySize(
+            rawValue: raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        ) ?? (version >= 2 ? .standard : .compact)
+    }
+
     static func blockType(_ value: Any?) -> ComputerUseDisplayBlockType? {
         guard let raw = value as? String else { return nil }
         return ComputerUseDisplayBlockType(
@@ -318,10 +474,10 @@ private enum DisplaySpecSanitizer {
         )
     }
 
-    static func items(_ value: Any?) -> [ComputerUseDisplayItem] {
+    static func items(_ value: Any?, maxItems: Int, version: Int) -> [ComputerUseDisplayItem] {
         ((value as? [[String: Any]]) ?? [])
-            .prefix(8)
-            .compactMap(ComputerUseDisplayItem.fromJSON)
+            .prefix(maxItems)
+            .compactMap { ComputerUseDisplayItem.fromJSON($0, version: version) }
     }
 
     static func stringArray(_ value: Any?, maxItems: Int, maxLength: Int) -> [String] {
@@ -348,6 +504,23 @@ private enum DisplaySpecSanitizer {
                 .prefix(maxColumns)
                 .map { string($0, maxLength: maxLength) }
             return cells.contains(where: { !$0.isEmpty }) ? cells : nil
+        }
+    }
+
+    static func deduplicatedHeaderRows(headers: [String], rows: [[String]]) -> [[String]] {
+        guard !headers.isEmpty, let first = rows.first else { return rows }
+        let normalizedHeaders = normalizedRow(headers)
+        let normalizedFirst = normalizedRow(first)
+        guard normalizedHeaders == normalizedFirst else { return rows }
+        return Array(rows.dropFirst())
+    }
+
+    private static func normalizedRow(_ row: [String]) -> [String] {
+        row.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined(separator: " ")
         }
     }
 }

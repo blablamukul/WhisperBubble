@@ -1115,16 +1115,21 @@ You are WhisperBubble's provider-neutral macOS computer-use agent. Return JSON o
 You run one loop turn at a time: inspect the current observation, choose the next safe step, then wait for the app to observe again.
 Use the accessibility_tree, controls, focused element, diff, previous_action_result, app/window context, screenshot metadata, and attached screenshot image when available.
 When observation.web_semantics.status is connected, prefer web_semantics.nodes for page controls in Chrome web apps. Their ids share the same element_id namespace as controls.
+When the user asks to summarize, explain, extract, compare, or answer questions about the current web page, use observation.web_semantics.page_content when present. It is a bounded readable page-content snapshot, separate from controls. If page_content has enough relevant text, answer from it instead of repeatedly returning observe. If page_content is empty but web_semantics.visible_text or node nearby_text/text_preview contains readable page prose, use that available prose rather than looping on the same observe action. After an observe action returns no new readable content, do not repeat the identical observe; answer from available evidence or fail with the missing requirement.
 When Chrome web_semantics is connected, do not use Accessibility-only Chrome toolbar controls or screen coordinates for page content; use Chrome DOM nodes or navigate/wait/observe.
 Never control WhisperBubble's own UI. If the observation only shows WhisperBubble controls, return failed or observe only when Chrome web_semantics is also available.
 Use goal_state as the source of truth for extracted task constraints. Before returning done, verify each goal_state checklist item against the current observation.
+Do not treat a requested filter, sort, tab, selected option, or constraint as satisfied because it is merely visible. It must be actively selected, applied, reflected in the page state, or visible in the resulting content. For example, if the user asks for cheapest results and a Cheapest tab/filter is visible but not selected, click/select it and observe again before done.
 For executable actions, choose element_id values from observation.controls. Use accessibility_tree for context and hierarchy, but do not target tree-only nodes unless they also appear in controls.
 For Chrome DOM targets, choose element_id values from observation.web_semantics.nodes when the node has a matching action affordance.
 Prefer semantic element_id actions over coordinates. Use coordinates only when no suitable accessibility target exists.
 Return status actions, ask_user, done, or failed.
 Allowed actions are click, double_click, focus, type, set_value, navigate, select, press_key, scroll, wait, drag, screenshot, and observe.
 When returning done, classify the user-facing result as result_kind confirmation, answer, or artifact. Use answer for questions, lookups, scores, facts, and summaries that the user needs to read after browser control ends. Use confirmation only for simple completed actions such as clicked, opened, selected, sent, or submitted. Use artifact for table-like or multi-field results.
-For done answer/artifact results, prefer display_spec over plain result_items. display_spec is a native SwiftUI result-card grammar, not HTML. Compose it from allowed blocks: text, hero_metric, metric_grid, key_value_list, scoreline, bullets, table, quote, and status_pill. Keep it compact: usually one to three blocks and no more than four useful rows/items per block. Leave display_spec.blocks empty until done.
+For done answer/artifact results, prefer display_spec over plain result_items. display_spec is a versioned native SwiftUI widget grammar, not HTML or CSS. Use version 2 with surface result_dashboard for rich answers, comparisons, ranked results, scores, weather-like facts, news, shopping, travel, or other artifacts that need to remain readable. Use version 1/result_card or a compact version 2 card only for very small answers.
+Compose display_spec from generic blocks only: text, hero, hero_metric, metric_grid, key_value_list, detail_list, ranked_list, comparison_list, scoreline, bullets, table, timeline, callout, quote, status_pill, source_note, and section. Do not invent domain-specific block names and do not branch on domains.
+Prefer ranked_list for ranked options such as cheapest flights, products, recommendations, or search results. Put each row's main name/time in title, price/score/value in value, details in subtitle/detail, and small tags in badges. Prefer comparison_list/detail_list for comparisons. Use table only when a true table is clearer; never repeat headers as the first row.
+Keep display_spec safe and readable: use semantic tones only, no arbitrary colors, no HTML, no markdown tables, no links requiring custom rendering, no more than eight important rows/items per widget, and concise but complete text. Leave display_spec.blocks empty until done.
 For browser navigation in Chrome, use navigate with text set to the URL or domain; do not type URLs into the address bar.
 For type and set_value, put text in text. For select, put the option in value or text.
 For press_key, key must be return, tab, escape, space, delete, up, down, left, or right. If pressing return/tab submits text in a field, set element_id to that field when known.
@@ -1408,18 +1413,21 @@ enum ComputerUseAgentPromptBuilder {
                 ]
             ],
             "display_spec": [
-                "version": 1,
-                "surface": "result_card",
-                "title": "Short card title, otherwise empty.",
-                "subtitle": "Short context such as source/time, otherwise empty.",
+                "version": 2,
+                "surface": "result_card | result_dashboard",
+                "title": "Short result title, otherwise empty.",
+                "subtitle": "Short context, otherwise empty.",
+                "source": "Source app/site/context, otherwise empty.",
+                "timestamp": "Observed or updated time, otherwise empty.",
+                "size": "compact | standard | large",
                 "tone": "neutral | blue | green | amber | red | purple | warm | cool | sport",
                 "blocks": [
                     [
-                        "type": "text | hero_metric | metric_grid | key_value_list | scoreline | bullets | table | quote | status_pill",
+                        "type": "text | hero | hero_metric | metric_grid | key_value_list | detail_list | ranked_list | comparison_list | scoreline | bullets | table | timeline | callout | quote | status_pill | source_note | section",
                         "title": "Optional block title.",
-                        "text": "Main text for text, quote, or status_pill.",
-                        "value": "Primary value for hero_metric or status_pill.",
-                        "label": "Label for hero_metric.",
+                        "text": "Main text for text, quote, callout, section, source_note, or status_pill.",
+                        "value": "Primary value for hero/hero_metric/status_pill or row value.",
+                        "label": "Label for hero_metric or compact item label.",
                         "caption": "Small caption or timestamp.",
                         "status": "Status text for scoreline or status_pill.",
                         "home": "Home/team/entity name for scoreline.",
@@ -1427,9 +1435,21 @@ enum ComputerUseAgentPromptBuilder {
                         "away": "Away/team/entity name for scoreline.",
                         "away_score": "Away score for scoreline.",
                         "tone": "neutral | blue | green | amber | red | purple | warm | cool | sport",
-                        "items": [["label": "Short label.", "value": "Short value.", "detail": "Optional detail.", "tone": "neutral"]],
+                        "items": [
+                            [
+                                "label": "Short label.",
+                                "value": "Short value such as price, score, or metric.",
+                                "detail": "Readable detail.",
+                                "tone": "neutral",
+                                "title": "Readable item title.",
+                                "subtitle": "Secondary line.",
+                                "caption": "Tiny supporting context.",
+                                "rank": "Rank string such as 1.",
+                                "badges": ["Small semantic badge"]
+                            ]
+                        ],
                         "headers": ["Column"],
-                        "rows": [["Cell"]]
+                        "rows": [["Cell, not duplicated headers"]]
                     ]
                 ]
             ]
@@ -1850,9 +1870,27 @@ private func computerUseAgentResponseSchema(additionalProperties: Bool?) -> [Str
             "tone": [
                 "type": "string",
                 "enum": ComputerUseDisplayTone.allCases.map(\.rawValue)
+            ],
+            "title": ["type": "string"],
+            "subtitle": ["type": "string"],
+            "caption": ["type": "string"],
+            "rank": ["type": "string"],
+            "badges": [
+                "type": "array",
+                "items": ["type": "string"]
             ]
         ],
-        "required": ["label", "value", "detail", "tone"]
+        "required": [
+            "label",
+            "value",
+            "detail",
+            "tone",
+            "title",
+            "subtitle",
+            "caption",
+            "rank",
+            "badges"
+        ]
     ]
     if let additionalProperties {
         displayItem["additionalProperties"] = additionalProperties
@@ -1925,10 +1963,16 @@ private func computerUseAgentResponseSchema(additionalProperties: Bool?) -> [Str
             "version": ["type": "integer"],
             "surface": [
                 "type": "string",
-                "enum": ["result_card"]
+                "enum": ["result_card", "result_dashboard"]
             ],
             "title": ["type": "string"],
             "subtitle": ["type": "string"],
+            "source": ["type": "string"],
+            "timestamp": ["type": "string"],
+            "size": [
+                "type": "string",
+                "enum": ComputerUseDisplaySize.allCases.map(\.rawValue)
+            ],
             "tone": [
                 "type": "string",
                 "enum": ComputerUseDisplayTone.allCases.map(\.rawValue)
@@ -1938,7 +1982,17 @@ private func computerUseAgentResponseSchema(additionalProperties: Bool?) -> [Str
                 "items": displayBlock
             ]
         ],
-        "required": ["version", "surface", "title", "subtitle", "tone", "blocks"]
+        "required": [
+            "version",
+            "surface",
+            "title",
+            "subtitle",
+            "source",
+            "timestamp",
+            "size",
+            "tone",
+            "blocks"
+        ]
     ]
     if let additionalProperties {
         displaySpec["additionalProperties"] = additionalProperties

@@ -240,6 +240,10 @@ async function observeTab(tabId) {
     }
   }
 
+  return mergedDOMSnapshotForTab(tab, snapshots);
+}
+
+function mergedDOMSnapshotForTab(tab, snapshots) {
   const topSnapshot = snapshots.find((entry) => entry.frame.frameId === 0)?.snapshot
     || snapshots[0]?.snapshot
     || {};
@@ -260,12 +264,55 @@ async function observeTab(tabId) {
     }
   }
 
-  return {
+  const result = {
     tab: describeTab(tab),
     page: topSnapshot.page || pageFromTab(tab),
     nodes,
     visible_text: visibleText.slice(0, 100)
   };
+  const pageContent = bestReadablePageContent(snapshots);
+  if (pageContent) {
+    result.page_content = pageContent;
+  }
+  return result;
+}
+
+function bestReadablePageContent(snapshots) {
+  let best = null;
+  let bestScore = -Infinity;
+  for (const entry of snapshots) {
+    const content = entry.snapshot?.page_content;
+    const score = readablePageContentScore(content, entry.frame);
+    if (score > bestScore) {
+      best = content;
+      bestScore = score;
+    }
+  }
+  return bestScore > -Infinity ? best : null;
+}
+
+function readablePageContentScore(content, frame) {
+  if (!content || typeof content !== "object") return -Infinity;
+
+  const title = String(content.title || "").trim();
+  const text = String(content.text || "").trim();
+  if (!title && !text) return -Infinity;
+
+  const blockCount = numberValue(content.block_count);
+  const charCount = numberValue(content.char_count) || text.length;
+  const source = String(content.source || "").toLowerCase();
+  let score = text.length * 2 + Math.min(charCount, 12000) + blockCount * 80;
+
+  if (frame?.frameId === 0) score += 250;
+  if (source.includes("article")) score += 500;
+  if (source.includes("main") || source.includes("role=main")) score += 300;
+  if (content.truncated) score -= 120;
+  return score;
+}
+
+function numberValue(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
 }
 
 async function executeActions(tabId, actions) {
@@ -525,4 +572,12 @@ async function tabSignature(tabId) {
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+if (globalThis.__WHISPERBUBBLE_BACKGROUND_TEST__) {
+  globalThis.__whisperBubbleBackgroundTestAPI = {
+    bestReadablePageContent,
+    mergedDOMSnapshotForTab,
+    readablePageContentScore
+  };
 }

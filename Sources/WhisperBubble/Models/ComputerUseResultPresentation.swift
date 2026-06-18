@@ -53,6 +53,8 @@ struct ComputerUseResultPresentation: Equatable {
 
     var displaySubtitle: String? {
         displaySpec?.subtitle.nilIfBlank
+            ?? displaySpec?.source.nilIfBlank
+            ?? displaySpec?.timestamp.nilIfBlank
     }
 
     var visibleItems: [ComputerUseResultItem] {

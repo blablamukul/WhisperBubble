@@ -117,6 +117,111 @@ final class ComputerUseResultPresentationTests: XCTestCase {
         XCTAssertGreaterThan(result.layoutUnits, 6)
     }
 
+    func testV2RankedListDashboardDecodesAndCopiesReadableRows() throws {
+        let displaySpec = try XCTUnwrap(ComputerUseDisplaySpec.fromJSON([
+            "version": 2,
+            "surface": "result_dashboard",
+            "title": "Cheapest Pune to Delhi Flights",
+            "subtitle": "Observed after selecting Cheapest",
+            "source": "Google Flights",
+            "timestamp": "Thu 18 Jun, 3:10 PM",
+            "size": "large",
+            "tone": "blue",
+            "blocks": [
+                [
+                    "type": "ranked_list",
+                    "title": "Best low fares",
+                    "text": "",
+                    "value": "",
+                    "label": "",
+                    "caption": "",
+                    "status": "",
+                    "home": "",
+                    "home_score": "",
+                    "away": "",
+                    "away_score": "",
+                    "tone": "neutral",
+                    "items": [
+                        [
+                            "rank": "1",
+                            "title": "06:20 - 08:30",
+                            "subtitle": "IndiGo nonstop, 2h 10m",
+                            "value": "INR 4,821",
+                            "detail": "Departs Pune early morning; arrives Delhi T1.",
+                            "caption": "Cheapest",
+                            "badges": ["Nonstop", "Lowest"],
+                            "label": "",
+                            "tone": "blue"
+                        ],
+                        [
+                            "rank": "2",
+                            "title": "11:45 - 14:05",
+                            "subtitle": "Air India nonstop, 2h 20m",
+                            "value": "INR 5,120",
+                            "detail": "",
+                            "caption": "",
+                            "badges": ["Nonstop"],
+                            "label": "",
+                            "tone": "neutral"
+                        ]
+                    ],
+                    "headers": [],
+                    "rows": []
+                ]
+            ]
+        ]))
+
+        XCTAssertTrue(displaySpec.isDashboard)
+        XCTAssertEqual(displaySpec.size, .large)
+        XCTAssertEqual(displaySpec.source, "Google Flights")
+        XCTAssertEqual(displaySpec.blocks.first?.type, .rankedList)
+        XCTAssertEqual(displaySpec.blocks.first?.items.first?.badges, ["Nonstop", "Lowest"])
+        XCTAssertGreaterThan(displaySpec.layoutUnits, 20)
+        XCTAssertTrue(displaySpec.copyText.contains("1. 06:20 - 08:30 - IndiGo nonstop, 2h 10m - INR 4,821"))
+        XCTAssertTrue(displaySpec.copyText.contains("Source: Google Flights"))
+    }
+
+    func testDuplicateTableHeaderRowIsDropped() throws {
+        let displaySpec = try XCTUnwrap(ComputerUseDisplaySpec.fromJSON([
+            "version": 2,
+            "surface": "result_dashboard",
+            "title": "Flight Options",
+            "subtitle": "",
+            "source": "",
+            "timestamp": "",
+            "size": "standard",
+            "tone": "blue",
+            "blocks": [
+                [
+                    "type": "table",
+                    "title": "Raw options",
+                    "text": "",
+                    "value": "",
+                    "label": "",
+                    "caption": "",
+                    "status": "",
+                    "home": "",
+                    "home_score": "",
+                    "away": "",
+                    "away_score": "",
+                    "tone": "neutral",
+                    "items": [],
+                    "headers": ["Time", "Airline", "Price"],
+                    "rows": [
+                        ["Time", "Airline", "Price"],
+                        ["06:20 - 08:30", "IndiGo", "INR 4,821"],
+                        ["11:45 - 14:05", "Air India", "INR 5,120"]
+                    ]
+                ]
+            ]
+        ]))
+
+        let table = try XCTUnwrap(displaySpec.blocks.first)
+        XCTAssertEqual(table.rows.count, 2)
+        XCTAssertEqual(table.rows.first, ["06:20 - 08:30", "IndiGo", "INR 4,821"])
+        XCTAssertFalse(displaySpec.copyText.contains("Time | Airline | Price\nTime | Airline | Price"))
+    }
+
     func testAgentDecisionDecodesDisplaySpec() throws {
         let decision = try ComputerUseAgentDecision.decodeJSON(
             """
@@ -162,5 +267,68 @@ final class ComputerUseResultPresentationTests: XCTestCase {
         XCTAssertEqual(decision.kind, .done)
         XCTAssertEqual(decision.displaySpec?.blocks.first?.type, .scoreline)
         XCTAssertEqual(decision.displaySpec?.title, "Portugal vs DR Congo")
+    }
+
+    func testAgentDecisionDecodesV2DisplaySpec() throws {
+        let decision = try ComputerUseAgentDecision.decodeJSON(
+            """
+            {
+              "status": "done",
+              "actions": [],
+              "summary": "Found readable results.",
+              "question": "",
+              "reason": "Cheapest filter was selected and results were visible.",
+              "result_kind": "artifact",
+              "result_title": "",
+              "result_items": [],
+              "display_spec": {
+                "version": 2,
+                "surface": "result_dashboard",
+                "title": "Cheapest options",
+                "subtitle": "Cheapest selected",
+                "source": "Google Flights",
+                "timestamp": "Observed now",
+                "size": "standard",
+                "tone": "blue",
+                "blocks": [
+                  {
+                    "type": "ranked_list",
+                    "title": "Lowest fares",
+                    "text": "",
+                    "value": "",
+                    "label": "",
+                    "caption": "",
+                    "status": "",
+                    "home": "",
+                    "home_score": "",
+                    "away": "",
+                    "away_score": "",
+                    "tone": "neutral",
+                    "items": [
+                      {
+                        "label": "",
+                        "value": "INR 4,821",
+                        "detail": "Nonstop, 2h 10m",
+                        "tone": "neutral",
+                        "title": "06:20 - 08:30",
+                        "subtitle": "IndiGo",
+                        "caption": "Cheapest",
+                        "rank": "1",
+                        "badges": ["Nonstop"]
+                      }
+                    ],
+                    "headers": [],
+                    "rows": []
+                  }
+                ]
+              }
+            }
+            """
+        )
+
+        XCTAssertEqual(decision.displaySpec?.version, 2)
+        XCTAssertEqual(decision.displaySpec?.surface, "result_dashboard")
+        XCTAssertEqual(decision.displaySpec?.blocks.first?.type, .rankedList)
+        XCTAssertEqual(decision.displaySpec?.blocks.first?.items.first?.rank, "1")
     }
 }

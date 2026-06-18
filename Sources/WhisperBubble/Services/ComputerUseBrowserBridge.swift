@@ -232,7 +232,8 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
                         page: activePage,
                         activeElementID: nil,
                         nodes: [],
-                        visibleText: []
+                        visibleText: [],
+                        pageContent: nil
                     )
                 }
             }
@@ -610,11 +611,41 @@ private extension BrowserDOMSnapshot {
         }
 
         let nodeObjects = snapshot["nodes"] as? [[String: Any]] ?? []
+        let pageContent = (snapshot["page_content"] as? [String: Any])
+            .flatMap(ComputerUseWebPageContent.init(dictionary:))
         self.init(
             page: page,
             nodes: nodeObjects.map(BrowserDOMNodeSnapshot.init(dictionary:)),
-            visibleText: snapshot["visible_text"] as? [String] ?? []
+            visibleText: snapshot["visible_text"] as? [String] ?? [],
+            pageContent: pageContent
         )
+    }
+}
+
+private extension ComputerUseWebPageContent {
+    init?(dictionary: [String: Any]) {
+        let title = dictionary["title"] as? String ?? ""
+        let text = dictionary["text"] as? String ?? ""
+        let blockCount = Self.intValue(dictionary["block_count"])
+        let characterCount = Self.intValue(dictionary["char_count"])
+        let source = dictionary["source"] as? String ?? ""
+        let content = ComputerUseWebPageContent(
+            title: title,
+            text: text,
+            blockCount: blockCount,
+            characterCount: characterCount,
+            isTruncated: dictionary["truncated"] as? Bool ?? false,
+            source: source
+        )
+        guard !content.isEmpty else { return nil }
+        self = content
+    }
+
+    private static func intValue(_ value: Any?) -> Int {
+        if let int = value as? Int { return int }
+        if let number = value as? NSNumber { return number.intValue }
+        if let string = value as? String { return Int(string) ?? 0 }
+        return 0
     }
 }
 

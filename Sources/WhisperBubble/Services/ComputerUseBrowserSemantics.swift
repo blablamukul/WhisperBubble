@@ -301,6 +301,23 @@ struct ComputerUseWebSemanticObservation: Equatable {
     let activeElementID: Int?
     let nodes: [ComputerUseWebSemanticNode]
     let visibleText: [String]
+    let pageContent: ComputerUseWebPageContent?
+
+    init(
+        status: ComputerUseBrowserAdapterStatus,
+        page: ComputerUseWebPage,
+        activeElementID: Int?,
+        nodes: [ComputerUseWebSemanticNode],
+        visibleText: [String],
+        pageContent: ComputerUseWebPageContent? = nil
+    ) {
+        self.status = status
+        self.page = page
+        self.activeElementID = activeElementID
+        self.nodes = nodes
+        self.visibleText = visibleText
+        self.pageContent = pageContent
+    }
 
     var isActionable: Bool {
         status == .connected && nodes.contains { !$0.actions.isEmpty }
@@ -313,7 +330,33 @@ struct ComputerUseWebSemanticObservation: Equatable {
             "page": page.dictionaryValue(),
             "active_element_id": activeElementID ?? 0,
             "nodes": nodes.map { $0.dictionaryValue() },
-            "visible_text": visibleText
+            "visible_text": visibleText,
+            "page_content": pageContent?.dictionaryValue() ?? [:]
+        ]
+    }
+}
+
+struct ComputerUseWebPageContent: Equatable {
+    let title: String
+    let text: String
+    let blockCount: Int
+    let characterCount: Int
+    let isTruncated: Bool
+    let source: String
+
+    var isEmpty: Bool {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func dictionaryValue() -> [String: Any] {
+        [
+            "title": title,
+            "text": text,
+            "block_count": blockCount,
+            "char_count": characterCount,
+            "truncated": isTruncated,
+            "source": source
         ]
     }
 }
@@ -497,15 +540,18 @@ struct BrowserDOMSnapshot: Equatable {
     let page: ComputerUseWebPage
     let nodes: [BrowserDOMNodeSnapshot]
     let visibleText: [String]
+    let pageContent: ComputerUseWebPageContent?
 
     init(
         page: ComputerUseWebPage,
         nodes: [BrowserDOMNodeSnapshot],
-        visibleText: [String] = []
+        visibleText: [String] = [],
+        pageContent: ComputerUseWebPageContent? = nil
     ) {
         self.page = page
         self.nodes = nodes
         self.visibleText = visibleText
+        self.pageContent = pageContent
     }
 }
 
@@ -626,6 +672,7 @@ enum BrowserDOMSnapshotNormalizer {
             activeElementID: normalizedNodes.first(where: \.isFocused)?.id,
             nodes: normalizedNodes,
             visibleText: compactVisibleText(from: snapshot, nodes: normalizedNodes),
+            pageContent: snapshot.pageContent?.isEmpty == true ? nil : snapshot.pageContent
         )
     }
 
@@ -804,7 +851,10 @@ enum BrowserDOMSnapshotNormalizer {
                 node.valuePreview
             ]
         }
-        return Array(compactStrings(snapshot.visibleText + nodeText).prefix(80))
+        let pageContentText = [
+            snapshot.pageContent?.title
+        ].compactMap { $0 }
+        return Array(compactStrings(snapshot.visibleText + nodeText + pageContentText).prefix(80))
     }
 
     private static func compactStrings(_ values: [String]) -> [String] {

@@ -65,4 +65,31 @@ final class BubbleLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.size.height, 150)
         XCTAssertEqual(metrics.cornerRadius, 26)
     }
+
+    func testV2StandardResultBubbleUsesDashboardSize() {
+        let metrics = BubbleLayout.metrics(
+            transcript: "Here are the cheapest readable options.",
+            mode: .computerUseResult,
+            resultLayoutUnits: 32,
+            resultDisplaySize: .standard
+        )
+
+        XCTAssertEqual(metrics.size.width, 580)
+        XCTAssertGreaterThanOrEqual(metrics.size.height, 280)
+        XCTAssertLessThanOrEqual(metrics.size.height, 520)
+        XCTAssertEqual(metrics.subtitleMaxWidth, 544)
+    }
+
+    func testV2LargeResultBubbleCapsAtLargeDashboardHeight() {
+        let metrics = BubbleLayout.metrics(
+            transcript: "A detailed result dashboard with several ranked rows and notes.",
+            mode: .computerUseResult,
+            resultLayoutUnits: 90,
+            resultDisplaySize: .large
+        )
+
+        XCTAssertEqual(metrics.size.width, 660)
+        XCTAssertEqual(metrics.size.height, 620)
+        XCTAssertEqual(metrics.subtitleMaxWidth, 624)
+    }
 }

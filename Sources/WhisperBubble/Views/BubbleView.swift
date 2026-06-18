@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct BubbleView: View {
@@ -10,7 +11,8 @@ struct BubbleView: View {
         let metrics = BubbleLayout.metrics(
             transcript: previewText,
             mode: model.mode,
-            resultLayoutUnits: computerUseResult?.layoutUnits ?? 0
+            resultLayoutUnits: computerUseResult?.layoutUnits ?? 0,
+            resultDisplaySize: computerUseResult?.displaySpec?.size
         )
 
         Group {
@@ -127,18 +129,22 @@ struct BubbleView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 SignalGlyph(level: model.level, mode: model.mode)
-                    .frame(width: 26, height: 26)
+                    .frame(
+                        width: result.displaySpec?.isDashboard == true ? 30 : 26,
+                        height: result.displaySpec?.isDashboard == true ? 30 : 26
+                    )
                     .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(result.displayTitle)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: result.displaySpec?.isDashboard == true ? 16 : 12, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(result.displaySpec?.isDashboard == true ? 2 : 1)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     Text(resultSubtitle(for: result))
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: result.displaySpec?.isDashboard == true ? 11 : 10, weight: .medium))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
@@ -155,8 +161,17 @@ struct BubbleView: View {
             }
 
             if let displaySpec = result.displaySpec {
-                ComputerUseDisplaySpecView(spec: displaySpec)
-                    .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                ScrollView {
+                    ComputerUseDisplaySpecView(spec: displaySpec)
+                        .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+                        .padding(.vertical, displaySpec.isDashboard ? 2 : 0)
+                }
+                .scrollIndicators(displaySpec.isDashboard ? .automatic : .hidden)
+                .frame(
+                    maxWidth: metrics.subtitleMaxWidth,
+                    maxHeight: max(86, metrics.size.height - metrics.verticalPadding * 2 - (displaySpec.isDashboard ? 58 : 48)),
+                    alignment: .topLeading
+                )
             } else {
                 genericComputerUseResultBody(result: result, metrics: metrics)
             }
@@ -434,7 +449,7 @@ private struct ChromeAdapterBadge: View {
     var body: some View {
         HStack(spacing: 4) {
             ChromeAdapterMark()
-                .frame(width: 12, height: 12)
+                .frame(width: 14, height: 14)
 
             Text(adapter.title)
                 .font(.system(size: 10, weight: .semibold))
@@ -451,31 +466,31 @@ private struct ChromeAdapterBadge: View {
 
 private struct ChromeAdapterMark: View {
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    AngularGradient(
-                        colors: [
-                            Color(red: 0.91, green: 0.20, blue: 0.16),
-                            Color(red: 0.98, green: 0.75, blue: 0.18),
-                            Color(red: 0.16, green: 0.64, blue: 0.30),
-                            Color(red: 0.18, green: 0.42, blue: 0.91),
-                            Color(red: 0.91, green: 0.20, blue: 0.16)
-                        ],
-                        center: .center
-                    )
-                )
-
-            Circle()
-                .fill(.background)
-                .frame(width: 6, height: 6)
-
-            Circle()
-                .fill(Color(red: 0.18, green: 0.42, blue: 0.91))
-                .frame(width: 4, height: 4)
+        Group {
+            if let icon = Self.chromeIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                Image(systemName: "app.connected.to.app.below.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color(red: 0.45, green: 0.68, blue: 1.0))
+            }
         }
+        .clipShape(Circle())
         .accessibilityHidden(true)
     }
+
+    private static let chromeIcon: NSImage? = {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            return nil
+        }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 32, height: 32)
+        return icon
+    }()
 }
 
 struct BubbleMetrics: Equatable {
@@ -495,7 +510,8 @@ enum BubbleLayout {
     static func metrics(
         transcript: String,
         mode: BubbleMode,
-        resultLayoutUnits: Int = 0
+        resultLayoutUnits: Int = 0,
+        resultDisplaySize: ComputerUseDisplaySize? = nil
     ) -> BubbleMetrics {
         if mode == .editing {
             let horizontalPadding: CGFloat = 16
@@ -522,14 +538,46 @@ enum BubbleLayout {
         }
 
         if mode == .computerUseResult {
-            let horizontalPadding: CGFloat = 16
+            let displaySize = resultDisplaySize ?? .compact
+            let width: CGFloat
+            let maxHeight: CGFloat
+            let minHeight: CGFloat
+            let unitHeight: CGFloat
+            switch displaySize {
+            case .compact:
+                width = 460
+                minHeight = 150
+                maxHeight = 286
+                unitHeight = 10
+            case .standard:
+                width = 580
+                minHeight = 280
+                maxHeight = 520
+                unitHeight = 11
+            case .large:
+                width = 660
+                minHeight = 340
+                maxHeight = 620
+                unitHeight = 11.5
+            }
+
+            let horizontalPadding: CGFloat = displaySize == .compact ? 16 : 18
             let lineLimit = min(max(lineLimit(for: transcript), 2), 5)
             let contentUnits = max(resultLayoutUnits, 2)
-            let height = CGFloat(108 + (lineLimit - 2) * 14 + min(contentUnits, 18) * 10)
+            let unitCap: Int
+            switch displaySize {
+            case .compact:
+                unitCap = 18
+            case .standard:
+                unitCap = 36
+            case .large:
+                unitCap = 48
+            }
+            let height = CGFloat(112 + (lineLimit - 2) * 14) + CGFloat(min(contentUnits, unitCap)) * unitHeight
             return BubbleMetrics(
-                size: CGSize(width: 460, height: min(max(height, 150), 286)),
+                size: CGSize(width: width, height: min(max(height, minHeight), maxHeight)),
                 previewLineLimit: lineLimit,
-                subtitleMaxWidth: 460 - horizontalPadding * 2,
+                subtitleMaxWidth: width - horizontalPadding * 2,
                 horizontalPadding: horizontalPadding,
                 verticalPadding: 14,
                 cornerRadius: 26
