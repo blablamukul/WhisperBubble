@@ -130,6 +130,12 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
                 self?.updateInteractivity(for: mode)
             }
             .store(in: &cancellables)
+
+        model.$computerUseResult
+            .sink { [weak self] _ in
+                self?.resizeWindowIfNeeded(animated: true)
+            }
+            .store(in: &cancellables)
     }
 
     private func resizeWindowIfNeeded(animated: Bool) {
@@ -152,7 +158,11 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
     }
 
     private func currentBubbleMetrics() -> BubbleMetrics {
-        BubbleLayout.metrics(transcript: model.previewTranscript, mode: model.mode)
+        BubbleLayout.metrics(
+            transcript: model.previewTranscript,
+            mode: model.mode,
+            resultLayoutUnits: model.computerUseResult?.layoutUnits ?? 0
+        )
     }
 
     private func updateInteractivity(for mode: BubbleMode) {
@@ -167,7 +177,10 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
     }
 
     private func isInteractive(mode: BubbleMode) -> Bool {
-        mode == .editing || mode == .awaitingApproval || mode.isComputerUseStatusMode
+        mode == .editing
+            || mode == .awaitingApproval
+            || mode == .computerUseResult
+            || mode.isComputerUseStatusMode
     }
 
     private func positionFrame(for bubbleSize: CGSize) -> CGRect {

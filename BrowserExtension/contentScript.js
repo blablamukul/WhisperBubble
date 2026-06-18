@@ -1062,8 +1062,13 @@ function dispatchTextInputEvents(element, text, inputType) {
 }
 
 function selectValue(action, element, value) {
+  const tagName = element.tagName.toLowerCase();
+  if (tagName !== "select" && !String(value || "").trim()) {
+    return verified(action, false, "Select value is missing");
+  }
+
   element.focus();
-  if (element.tagName.toLowerCase() === "select") {
+  if (tagName === "select") {
     const option = Array.from(element.options).find((candidate) => {
       return candidate.value === value || candidate.text.trim() === value.trim();
     });

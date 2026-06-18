@@ -1123,6 +1123,8 @@ For Chrome DOM targets, choose element_id values from observation.web_semantics.
 Prefer semantic element_id actions over coordinates. Use coordinates only when no suitable accessibility target exists.
 Return status actions, ask_user, done, or failed.
 Allowed actions are click, double_click, focus, type, set_value, navigate, select, press_key, scroll, wait, drag, screenshot, and observe.
+When returning done, classify the user-facing result as result_kind confirmation, answer, or artifact. Use answer for questions, lookups, scores, facts, and summaries that the user needs to read after browser control ends. Use confirmation only for simple completed actions such as clicked, opened, selected, sent, or submitted. Use artifact for table-like or multi-field results.
+For done answer/artifact results, prefer display_spec over plain result_items. display_spec is a native SwiftUI result-card grammar, not HTML. Compose it from allowed blocks: text, hero_metric, metric_grid, key_value_list, scoreline, bullets, table, quote, and status_pill. Keep it compact: usually one to three blocks and no more than four useful rows/items per block. Leave display_spec.blocks empty until done.
 For browser navigation in Chrome, use navigate with text set to the URL or domain; do not type URLs into the address bar.
 For type and set_value, put text in text. For select, put the option in value or text.
 For press_key, key must be return, tab, escape, space, delete, up, down, left, or right. If pressing return/tab submits text in a field, set element_id to that field when known.
@@ -1396,7 +1398,41 @@ enum ComputerUseAgentPromptBuilder {
             ],
             "summary": "Done summary, or empty until done.",
             "question": "Question for ask_user, otherwise empty.",
-            "reason": "Brief reason for this turn."
+            "reason": "Brief reason for this turn.",
+            "result_kind": "none | confirmation | answer | artifact",
+            "result_title": "Short title for done answer/artifact cards, otherwise empty.",
+            "result_items": [
+                [
+                    "label": "Short label, otherwise empty.",
+                    "value": "Short value, otherwise empty."
+                ]
+            ],
+            "display_spec": [
+                "version": 1,
+                "surface": "result_card",
+                "title": "Short card title, otherwise empty.",
+                "subtitle": "Short context such as source/time, otherwise empty.",
+                "tone": "neutral | blue | green | amber | red | purple | warm | cool | sport",
+                "blocks": [
+                    [
+                        "type": "text | hero_metric | metric_grid | key_value_list | scoreline | bullets | table | quote | status_pill",
+                        "title": "Optional block title.",
+                        "text": "Main text for text, quote, or status_pill.",
+                        "value": "Primary value for hero_metric or status_pill.",
+                        "label": "Label for hero_metric.",
+                        "caption": "Small caption or timestamp.",
+                        "status": "Status text for scoreline or status_pill.",
+                        "home": "Home/team/entity name for scoreline.",
+                        "home_score": "Home score for scoreline.",
+                        "away": "Away/team/entity name for scoreline.",
+                        "away_score": "Away score for scoreline.",
+                        "tone": "neutral | blue | green | amber | red | purple | warm | cool | sport",
+                        "items": [["label": "Short label.", "value": "Short value.", "detail": "Optional detail.", "tone": "neutral"]],
+                        "headers": ["Column"],
+                        "rows": [["Cell"]]
+                    ]
+                ]
+            ]
         ])))
 
         Return only JSON matching the response schema.
@@ -1793,6 +1829,121 @@ private func computerUseAgentResponseSchema(additionalProperties: Bool?) -> [Str
         actionItem["additionalProperties"] = additionalProperties
     }
 
+    var resultItem: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "label": ["type": "string"],
+            "value": ["type": "string"]
+        ],
+        "required": ["label", "value"]
+    ]
+    if let additionalProperties {
+        resultItem["additionalProperties"] = additionalProperties
+    }
+
+    var displayItem: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "label": ["type": "string"],
+            "value": ["type": "string"],
+            "detail": ["type": "string"],
+            "tone": [
+                "type": "string",
+                "enum": ComputerUseDisplayTone.allCases.map(\.rawValue)
+            ]
+        ],
+        "required": ["label", "value", "detail", "tone"]
+    ]
+    if let additionalProperties {
+        displayItem["additionalProperties"] = additionalProperties
+    }
+
+    let rowItem: [String: Any] = [
+        "type": "array",
+        "items": ["type": "string"]
+    ]
+
+    var displayBlock: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "type": [
+                "type": "string",
+                "enum": ComputerUseDisplayBlockType.allCases.map(\.rawValue)
+            ],
+            "title": ["type": "string"],
+            "text": ["type": "string"],
+            "value": ["type": "string"],
+            "label": ["type": "string"],
+            "caption": ["type": "string"],
+            "status": ["type": "string"],
+            "home": ["type": "string"],
+            "home_score": ["type": "string"],
+            "away": ["type": "string"],
+            "away_score": ["type": "string"],
+            "tone": [
+                "type": "string",
+                "enum": ComputerUseDisplayTone.allCases.map(\.rawValue)
+            ],
+            "items": [
+                "type": "array",
+                "items": displayItem
+            ],
+            "headers": [
+                "type": "array",
+                "items": ["type": "string"]
+            ],
+            "rows": [
+                "type": "array",
+                "items": rowItem
+            ]
+        ],
+        "required": [
+            "type",
+            "title",
+            "text",
+            "value",
+            "label",
+            "caption",
+            "status",
+            "home",
+            "home_score",
+            "away",
+            "away_score",
+            "tone",
+            "items",
+            "headers",
+            "rows"
+        ]
+    ]
+    if let additionalProperties {
+        displayBlock["additionalProperties"] = additionalProperties
+    }
+
+    var displaySpec: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "version": ["type": "integer"],
+            "surface": [
+                "type": "string",
+                "enum": ["result_card"]
+            ],
+            "title": ["type": "string"],
+            "subtitle": ["type": "string"],
+            "tone": [
+                "type": "string",
+                "enum": ComputerUseDisplayTone.allCases.map(\.rawValue)
+            ],
+            "blocks": [
+                "type": "array",
+                "items": displayBlock
+            ]
+        ],
+        "required": ["version", "surface", "title", "subtitle", "tone", "blocks"]
+    ]
+    if let additionalProperties {
+        displaySpec["additionalProperties"] = additionalProperties
+    }
+
     var schema: [String: Any] = [
         "type": "object",
         "properties": [
@@ -1806,9 +1957,29 @@ private func computerUseAgentResponseSchema(additionalProperties: Bool?) -> [Str
             ],
             "summary": ["type": "string"],
             "question": ["type": "string"],
-            "reason": ["type": "string"]
+            "reason": ["type": "string"],
+            "result_kind": [
+                "type": "string",
+                "enum": ComputerUseResultKind.allCases.map(\.rawValue)
+            ],
+            "result_title": ["type": "string"],
+            "result_items": [
+                "type": "array",
+                "items": resultItem
+            ],
+            "display_spec": displaySpec
         ],
-        "required": ["status", "actions", "summary", "question", "reason"]
+        "required": [
+            "status",
+            "actions",
+            "summary",
+            "question",
+            "reason",
+            "result_kind",
+            "result_title",
+            "result_items",
+            "display_spec"
+        ]
     ]
     if let additionalProperties {
         schema["additionalProperties"] = additionalProperties

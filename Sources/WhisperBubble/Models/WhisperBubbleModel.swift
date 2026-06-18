@@ -28,6 +28,7 @@ enum BubbleMode: Equatable {
     case controllingApp
     case awaitingApproval
     case controlledApp
+    case computerUseResult
     case blocked(String)
     case copied
     case copiedRevision
@@ -74,6 +75,8 @@ enum BubbleMode: Equatable {
             "Approve Action"
         case .controlledApp:
             "Controlled App"
+        case .computerUseResult:
+            "Result"
         case .blocked:
             "Blocked"
         case .copied:
@@ -222,6 +225,8 @@ final class WhisperBubbleModel: ObservableObject {
     @Published var approvalRequest: ApprovalRequest?
     @Published var computerUseLLMHealth: HealthState = .warning("Not tested")
     @Published var computerUseStatus: ComputerUseStatus?
+    @Published var computerUseResult: ComputerUseResultPresentation?
+    @Published var computerUseResultCopied: Bool = false
 
     let accessibilityBridge = AccessibilityBridge()
     private lazy var browserBridge = ComputerUseBrowserBridge(
@@ -515,6 +520,8 @@ final class WhisperBubbleModel: ObservableObject {
         mode = .preparing
         isCompleting = false
         completionBehavior = .insertImmediately
+        computerUseResult = nil
+        computerUseResultCopied = false
 
         let targetFrame = accessibilityBridge.focusedElementFrame()
         pendingFocusedFrame = targetFrame
@@ -702,6 +709,9 @@ final class WhisperBubbleModel: ObservableObject {
             fail("No speech detected.")
             return
         }
+
+        computerUseResult = nil
+        computerUseResultCopied = false
 
         do {
             let intentFormCandidates = IntentRouter.shouldCaptureFields(
@@ -911,21 +921,28 @@ final class WhisperBubbleModel: ObservableObject {
         closeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.bubblePresenter?.hide()
-                self?.mode = .idle
-                self?.setTranscript("", animated: false)
-                self?.editableTranscript = ""
-                self?.level = 0
-                self?.pendingSelectedText = nil
-                self?.pendingAppContext = nil
-                self?.pendingFocusedFrame = nil
-                self?.pendingFocusedTextElement = nil
-                self?.approvalRequest = nil
-                self?.pendingComputerUseApproval = nil
-                self?.computerUseStatus = nil
-                self?.activeComputerUseTask = nil
-                self?.completionTask = nil
+                self?.resetAfterClose()
             }
         }
+    }
+
+    private func resetAfterClose() {
+        mode = .idle
+        setTranscript("", animated: false)
+        editableTranscript = ""
+        level = 0
+        pendingSelectedText = nil
+        pendingAppContext = nil
+        pendingFocusedFrame = nil
+        pendingFocusedTextElement = nil
+        approvalRequest = nil
+        pendingComputerUseApproval = nil
+        pendingBrowserHostApproval = nil
+        computerUseStatus = nil
+        computerUseResult = nil
+        computerUseResultCopied = false
+        activeComputerUseTask = nil
+        completionTask = nil
     }
 
     private func computerUseGoalState(for transcript: String) async -> ComputerUseGoalState {
@@ -1049,6 +1066,21 @@ final class WhisperBubbleModel: ObservableObject {
         scheduleClose()
     }
 
+    func copyComputerUseResult() {
+        guard let result = computerUseResult else { return }
+        let text = result.copyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        accessibilityBridge.copyToClipboard(text)
+        computerUseResultCopied = true
+    }
+
+    func dismissComputerUseResult() {
+        closeTimer?.invalidate()
+        bubblePresenter?.hide()
+        resetAfterClose()
+    }
+
     func cancelEditableTranscript() {
         editableTranscript = ""
         setTranscript("", animated: false)
@@ -1129,6 +1161,7 @@ final class WhisperBubbleModel: ObservableObject {
         pendingBrowserHostApproval = nil
         approvalRequest = nil
         computerUseStatus = nil
+        computerUseResult = nil
         setTranscript("", animated: false)
         mode = .dismissed
         scheduleClose()
@@ -1143,6 +1176,7 @@ final class WhisperBubbleModel: ObservableObject {
         pendingComputerUseApproval = nil
         approvalRequest = nil
         computerUseStatus = nil
+        computerUseResult = nil
         audioCapture.stop()
         realtimeClient?.disconnect()
         realtimeClient = nil
@@ -1485,10 +1519,28 @@ final class WhisperBubbleModel: ObservableObject {
         switch result.outcome {
         case .done:
             finishComputerUseBrowserSession()
-            setTranscript(result.summary, animated: true)
-            mode = .controlledApp
+            let presentation = result.resultPresentation ?? ComputerUseResultPresentation.fromAgentDecision(
+                preferredKind: .none,
+                title: "",
+                summary: result.summary,
+                items: [],
+                displaySpec: nil,
+                goal: "",
+                appName: pendingAppContext?.name
+            )
+            setTranscript(presentation.summary, animated: true)
+            if presentation.isPersistent {
+                computerUseResult = presentation
+                computerUseResultCopied = false
+                mode = .computerUseResult
+                bubblePresenter?.show(near: pendingFocusedFrame, level: level)
+            } else {
+                computerUseResult = nil
+                computerUseResultCopied = false
+                mode = .controlledApp
+            }
             computerUseStatus = nil
-            return true
+            return !presentation.isPersistent
         case .approvalRequired:
             guard let approval = result.approval else {
                 finishComputerUseBrowserSession()

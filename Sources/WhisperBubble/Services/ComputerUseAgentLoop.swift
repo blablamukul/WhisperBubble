@@ -99,15 +99,20 @@ struct ComputerUseLoopResult {
     let summary: String
     let question: String?
     let failureReason: String?
+    let resultPresentation: ComputerUseResultPresentation?
     let approval: PendingComputerUseAgentApproval?
     let browserHostApproval: PendingComputerUseBrowserHostApproval?
 
-    static func done(_ summary: String) -> ComputerUseLoopResult {
+    static func done(
+        _ summary: String,
+        resultPresentation: ComputerUseResultPresentation? = nil
+    ) -> ComputerUseLoopResult {
         ComputerUseLoopResult(
             outcome: .done,
             summary: summary.nilIfBlank ?? "Action complete",
             question: nil,
             failureReason: nil,
+            resultPresentation: resultPresentation,
             approval: nil,
             browserHostApproval: nil
         )
@@ -119,6 +124,7 @@ struct ComputerUseLoopResult {
             summary: approval.preview,
             question: nil,
             failureReason: nil,
+            resultPresentation: nil,
             approval: approval,
             browserHostApproval: nil
         )
@@ -130,6 +136,7 @@ struct ComputerUseLoopResult {
             summary: approval.preview,
             question: nil,
             failureReason: nil,
+            resultPresentation: nil,
             approval: nil,
             browserHostApproval: approval
         )
@@ -141,6 +148,7 @@ struct ComputerUseLoopResult {
             summary: question.nilIfBlank ?? "More information is needed.",
             question: question.nilIfBlank ?? "More information is needed.",
             failureReason: nil,
+            resultPresentation: nil,
             approval: nil,
             browserHostApproval: nil
         )
@@ -152,6 +160,7 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Could not complete app action.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Could not complete app action.",
+            resultPresentation: nil,
             approval: nil,
             browserHostApproval: nil
         )
@@ -163,6 +172,7 @@ struct ComputerUseLoopResult {
             summary: reason.nilIfBlank ?? "Computer use was blocked.",
             question: nil,
             failureReason: reason.nilIfBlank ?? "Computer use was blocked.",
+            resultPresentation: nil,
             approval: nil,
             browserHostApproval: nil
         )
@@ -502,6 +512,10 @@ struct ComputerUseAgentDecision: Equatable {
     let summary: String
     let question: String
     let reason: String
+    var resultKind: ComputerUseResultKind = .none
+    var resultTitle: String = ""
+    var resultItems: [ComputerUseResultItem] = []
+    var displaySpec: ComputerUseDisplaySpec?
 
     static func decodeJSON(_ text: String) throws -> ComputerUseAgentDecision {
         let data = Data(text.utf8)
@@ -550,7 +564,18 @@ struct ComputerUseAgentDecision: Equatable {
             question: ((object["question"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines),
             reason: ((object["reason"] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            resultKind: ComputerUseResultKind(
+                rawValue: ((object["result_kind"] as? String) ?? "none")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+            ) ?? .none,
+            resultTitle: ((object["result_title"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            resultItems: ((object["result_items"] as? [[String: Any]]) ?? [])
+                .compactMap(ComputerUseResultItem.fromJSON),
+            displaySpec: (object["display_spec"] as? [String: Any])
+                .flatMap(ComputerUseDisplaySpec.fromJSON)
         )
     }
 }
@@ -1144,20 +1169,38 @@ final class ComputerUseAgentLoop {
                     "summary": decision.summary,
                     "question": decision.question,
                     "reason": decision.reason,
+                    "result_kind": decision.resultKind.rawValue,
+                    "result_title": decision.resultTitle,
+                    "result_items": decision.resultItems.map { $0.dictionaryValue() },
+                    "display_spec": decision.displaySpec?.dictionaryValue() ?? [:],
                     "actions": decision.actions.map { $0.dictionaryValue() }
                 ]
             )
 
             switch decision.kind {
             case .done:
-                return .done(decision.summary.nilIfBlank ?? "Action complete")
+                let presentation = ComputerUseResultPresentation.fromAgentDecision(
+                    preferredKind: decision.resultKind,
+                    title: decision.resultTitle,
+                    summary: decision.summary,
+                    items: decision.resultItems,
+                    displaySpec: decision.displaySpec,
+                    goal: state.input.rawTranscript,
+                    appName: observation.appName ?? state.input.appContext?.name
+                )
+                return .done(
+                    presentation.summary,
+                    resultPresentation: presentation
+                )
             case .failed:
                 return .failed(decision.reason.nilIfBlank ?? decision.summary.nilIfBlank ?? "The provider could not complete the task.")
             case .askUser:
                 return .askUser(decision.question.nilIfBlank ?? decision.reason.nilIfBlank ?? "More information is needed.")
             case .actions:
                 let actions = ComputerUseActionSequencer.targetedKeyPresses(
-                    in: decision.actions.compactMap { $0.normalized() }
+                    in: ComputerUseActionSequencer.executableActions(
+                        in: decision.actions.compactMap { $0.normalized() }
+                    )
                 )
                 guard !actions.isEmpty else {
                     return .failed("The provider returned no executable actions.")
@@ -1434,6 +1477,12 @@ final class ComputerUseAgentLoop {
 }
 
 enum ComputerUseActionSequencer {
+    static func executableActions(in actions: [ComputerUseAgentAction]) -> [ComputerUseAgentAction] {
+        actions.filter { action in
+            !(action.normalizedAction == "select" && action.primaryText.nilIfBlank == nil)
+        }
+    }
+
     static func targetedKeyPresses(in actions: [ComputerUseAgentAction]) -> [ComputerUseAgentAction] {
         var lastKeyboardTargetID = 0
         var lastKeyboardTargetLabel = ""
@@ -1549,9 +1598,17 @@ enum ComputerUseRiskPolicy {
             return false
         }
 
-        if alwaysAskMatches == Set(["submit"]),
-           isBenignAIChatPromptSubmission(actions: actions, observation: observation) {
-            return false
+        if alwaysAskMatches == Set(["submit"]) {
+            if isBenignAIChatPromptSubmission(actions: actions, observation: observation) {
+                return false
+            }
+            if isBenignSearchOrFormSubmission(
+                actions: actions,
+                decisionText: decisionText,
+                observation: observation
+            ) {
+                return false
+            }
         }
 
         guard words.contains("send") || words.contains("sent") else {
@@ -1615,6 +1672,55 @@ enum ComputerUseRiskPolicy {
             "oauth", "authorize", "approval", "approve"
         ]
         return words.isDisjoint(with: sensitiveContext)
+    }
+
+    private static func isBenignSearchOrFormSubmission(
+        actions: [ComputerUseAgentAction],
+        decisionText: String,
+        observation: ComputerUseObservation
+    ) -> Bool {
+        let hasTextEntry = actions.contains {
+            ["type", "set_value", "select"].contains($0.normalizedAction)
+                && $0.primaryText.nilIfBlank != nil
+        }
+        guard hasTextEntry else { return false }
+
+        let submitsWithReturn = actions.contains {
+            $0.normalizedAction == "press_key"
+                && ["return", "enter"].contains($0.key)
+        }
+        guard submitsWithReturn else { return false }
+
+        let actionWords = Set(normalizedWords(in: ([decisionText] + actions.map(riskText)).joined(separator: " ")))
+        let sensitiveActionWords: Set<String> = [
+            "send", "sent", "delete", "remove", "trash", "purchase", "buy",
+            "pay", "payment", "order", "book", "booking", "checkout", "confirm",
+            "approve", "archive", "upload", "share", "authorize", "login",
+            "password", "credential", "credentials", "otp", "mfa", "2fa",
+            "oauth", "secret", "token", "recipient", "recipients", "subject"
+        ]
+        guard actionWords.isDisjoint(with: sensitiveActionWords) else {
+            return false
+        }
+
+        var contextFragments: [String] = []
+        contextFragments.append(observation.appName ?? "")
+        contextFragments.append(observation.bundleIdentifier ?? "")
+        contextFragments.append(observation.windowTitle ?? "")
+        contextFragments.append(observation.webSemantics?.page.url ?? "")
+        contextFragments.append(observation.webSemantics?.page.title ?? "")
+        contextFragments.append(contentsOf: observation.visibleText.prefix(80))
+        contextFragments.append(contentsOf: (observation.webSemantics?.visibleText ?? []).prefix(80))
+        let contextWords = Set(normalizedWords(in: contextFragments.joined(separator: " ")))
+        let sensitiveContext: Set<String> = [
+            "email", "mail", "gmail", "outlook", "message", "compose",
+            "recipient", "recipients", "subject", "payment", "checkout",
+            "cart", "order", "purchase", "pay", "delete", "remove", "trash",
+            "password", "credential", "credentials", "otp", "mfa", "2fa",
+            "oauth", "authorize", "approval", "approve", "secret", "token",
+            "bank", "card", "cvv", "upi"
+        ]
+        return contextWords.isDisjoint(with: sensitiveContext)
     }
 
     private static func riskText(for action: ComputerUseAgentAction) -> String {

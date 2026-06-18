@@ -6,13 +6,21 @@ struct BubbleView: View {
     var body: some View {
         let targetSubtitle = subtitle
         let previewText = model.transcript.isEmpty ? targetSubtitle : model.previewTranscript
-        let metrics = BubbleLayout.metrics(transcript: previewText, mode: model.mode)
+        let computerUseResult = model.computerUseResult
+        let metrics = BubbleLayout.metrics(
+            transcript: previewText,
+            mode: model.mode,
+            resultLayoutUnits: computerUseResult?.layoutUnits ?? 0
+        )
 
         Group {
             if model.mode == .editing {
                 editorContent(metrics: metrics)
             } else if model.mode == .awaitingApproval {
                 approvalContent(metrics: metrics)
+            } else if let computerUseResult,
+                      model.mode == .computerUseResult {
+                computerUseResultContent(result: computerUseResult, metrics: metrics)
             } else if let computerUseStatus = model.computerUseStatus,
                       model.mode.isComputerUseStatusMode {
                 computerUseContent(status: computerUseStatus, metrics: metrics)
@@ -110,6 +118,97 @@ struct BubbleView: View {
         }
         .padding(.horizontal, metrics.horizontalPadding)
         .padding(.vertical, metrics.verticalPadding)
+    }
+
+    private func computerUseResultContent(
+        result: ComputerUseResultPresentation,
+        metrics: BubbleMetrics
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                SignalGlyph(level: model.level, mode: model.mode)
+                    .frame(width: 26, height: 26)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(result.displayTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(resultSubtitle(for: result))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                iconButton("doc.on.doc", help: "Copy Result") {
+                    model.copyComputerUseResult()
+                }
+
+                iconButton("xmark", help: "Dismiss") {
+                    model.dismissComputerUseResult()
+                }
+            }
+
+            if let displaySpec = result.displaySpec {
+                ComputerUseDisplaySpecView(spec: displaySpec)
+                    .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+            } else {
+                genericComputerUseResultBody(result: result, metrics: metrics)
+            }
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+    }
+
+    @ViewBuilder
+    private func genericComputerUseResultBody(
+        result: ComputerUseResultPresentation,
+        metrics: BubbleMetrics
+    ) -> some View {
+        Text(result.summary)
+            .font(.system(size: 11, weight: .regular))
+            .foregroundStyle(.secondary)
+            .lineLimit(metrics.previewLineLimit)
+            .truncationMode(.tail)
+            .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+
+        if !result.visibleItems.isEmpty {
+            VStack(spacing: 5) {
+                ForEach(Array(result.visibleItems.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        let label = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !label.isEmpty {
+                            Text(label)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .frame(width: 86, alignment: .leading)
+                        }
+
+                        Text(item.value)
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .padding(.top, 1)
+        }
+    }
+
+    private func resultSubtitle(for result: ComputerUseResultPresentation) -> String {
+        if model.computerUseResultCopied {
+            return "Copied"
+        }
+        return result.displaySubtitle ?? result.sourceAppName.map { "From \($0)" } ?? "Computer Use Result"
     }
 
     private func editorContent(metrics: BubbleMetrics) -> some View {
@@ -247,6 +346,8 @@ struct BubbleView: View {
             "Approve Action"
         case .controlledApp:
             "Controlled App"
+        case .computerUseResult:
+            "Result"
         case .blocked:
             "Blocked"
         case .copied:
@@ -306,6 +407,8 @@ struct BubbleView: View {
             return model.approvalRequest?.preview ?? "Review before continuing"
         case .controlledApp:
             return "Action complete"
+        case .computerUseResult:
+            return model.computerUseResult?.summary ?? "Result ready"
         case .blocked(let message):
             return message
         case .copied:
@@ -389,7 +492,11 @@ struct BubbleMetrics: Equatable {
 }
 
 enum BubbleLayout {
-    static func metrics(transcript: String, mode: BubbleMode) -> BubbleMetrics {
+    static func metrics(
+        transcript: String,
+        mode: BubbleMode,
+        resultLayoutUnits: Int = 0
+    ) -> BubbleMetrics {
         if mode == .editing {
             let horizontalPadding: CGFloat = 16
             return BubbleMetrics(
@@ -410,6 +517,21 @@ enum BubbleLayout {
                 subtitleMaxWidth: 360 - horizontalPadding * 2,
                 horizontalPadding: horizontalPadding,
                 verticalPadding: 13,
+                cornerRadius: 26
+            )
+        }
+
+        if mode == .computerUseResult {
+            let horizontalPadding: CGFloat = 16
+            let lineLimit = min(max(lineLimit(for: transcript), 2), 5)
+            let contentUnits = max(resultLayoutUnits, 2)
+            let height = CGFloat(108 + (lineLimit - 2) * 14 + min(contentUnits, 18) * 10)
+            return BubbleMetrics(
+                size: CGSize(width: 460, height: min(max(height, 150), 286)),
+                previewLineLimit: lineLimit,
+                subtitleMaxWidth: 460 - horizontalPadding * 2,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: 14,
                 cornerRadius: 26
             )
         }
@@ -558,6 +680,8 @@ private struct SignalGlyph: View {
             "checkmark.shield"
         case .controlledApp:
             "cursorarrow.rays"
+        case .computerUseResult:
+            "text.bubble"
         case .blocked:
             "hand.raised"
         case .copied:

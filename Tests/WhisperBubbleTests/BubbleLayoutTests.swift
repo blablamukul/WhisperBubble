@@ -53,4 +53,16 @@ final class BubbleLayoutTests: XCTestCase {
         XCTAssertEqual(metrics.previewLineLimit, 3)
         XCTAssertEqual(metrics.cornerRadius, 26)
     }
+
+    func testComputerUseResultBubbleUsesPersistentResultSize() {
+        let metrics = BubbleLayout.metrics(
+            transcript: "Portugal lead DR Congo two nil in the second half.",
+            mode: .computerUseResult,
+            resultLayoutUnits: 4
+        )
+
+        XCTAssertEqual(metrics.size.width, 460)
+        XCTAssertGreaterThanOrEqual(metrics.size.height, 150)
+        XCTAssertEqual(metrics.cornerRadius, 26)
+    }
 }

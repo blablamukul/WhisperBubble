@@ -222,6 +222,11 @@ Start-to-end flow:
    Return, arrow keys, drags, or scroll events.
 7. While the loop runs, the bubble shows the current stage, step count, access
    mode, current action preview, and goal summary.
+8. When the loop finishes, simple action confirmations close quickly. Answer,
+   lookup, score, summary, and table-like results stay open as a native result
+   card with copy and dismiss controls. Rich answer cards are composed from the
+   model's validated `display_spec` blocks, with fallback to a plain summary and
+   key-value rows when no display spec is available.
 
 Dropdown support is best when the target is an `AXComboBox`, `AXPopUpButton`,
 or a web select that exposes its options through Accessibility. If options are

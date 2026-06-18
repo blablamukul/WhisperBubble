@@ -32,6 +32,9 @@ execution unless Computer Use Full Access is enabled in the app menu.
 
 The floating bubble shows the current stage, step count, access mode, current
 action preview, and goal summary while the loop is running.
+When the loop finishes, simple action confirmations still close quickly. If the
+done result is an answer, lookup, score, summary, or table-like artifact, the
+bubble stays open as a native result card with copy and dismiss controls.
 
 ## Observation Contract
 
@@ -86,6 +89,15 @@ Provider actions normalize into `ComputerUseAgentAction`:
 - `drag`
 - `screenshot`
 - `observe`
+
+Done decisions also carry result display metadata: `result_kind`
+(`confirmation`, `answer`, or `artifact`), `result_title`, and optional fallback
+`result_items`. Rich answers should prefer `display_spec`, a versioned native
+SwiftUI result-card grammar. Its allowed blocks are `text`, `hero_metric`,
+`metric_grid`, `key_value_list`, `scoreline`, `bullets`, `table`, `quote`, and
+`status_pill`. The app validates and renders these blocks natively rather than
+rendering model-supplied HTML, so answer surfaces remain compact, accessible,
+and system-adaptive.
 
 Actions may target an `element_id`, coordinates, text/value, key, direction,
 scroll delta, wait seconds, or drag path depending on the action. Execution

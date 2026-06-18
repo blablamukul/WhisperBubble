@@ -114,7 +114,12 @@ Last-insert correction and `form bubble` use separate JSON contracts:
 - form fill returns an ordered `fields` array with `field_id`, `label`, and
   `value`.
 - computer-use agent turns return `status` (`actions`, `ask_user`, `done`, or
-  `failed`) plus a provider-neutral `actions` array. Actions support semantic
+  `failed`) plus a provider-neutral `actions` array. Done turns can also return
+  result display metadata (`result_kind`, `result_title`, `result_items`, and
+  `display_spec`) so informational tasks can stay visible in a native result
+  card. `display_spec` is a versioned SwiftUI block grammar, not HTML; supported
+  blocks include text, hero metrics, metric grids, key-value lists, scorelines,
+  bullets, tables, quotes, and status pills. Actions support semantic
   `element_id` targets, optional coordinates, keys, scrolling, waits, drags,
   screenshot/observe requests, and text/value fields.
 
@@ -175,7 +180,9 @@ before execution unless Computer Use Full Access is enabled. The floating bubble
 remains clear Liquid Glass on macOS 26 via the `NSGlassEffectView` host;
 approval and review modes only make the same panel interactive. While the
 agent loop runs, the bubble shows the stage, step count, access mode, current
-action, and goal summary so the user can see what the loop is doing.
+action, and goal summary so the user can see what the loop is doing. Simple
+action completions close quickly, while answer and artifact completions remain
+open with copy and dismiss controls.
 
 LLM traces are written to:
 

@@ -350,6 +350,27 @@ test("executeDOMActions updates values, select fields, and checkbox state with D
   assert.ok(country.events.some((event) => event.type === "change"));
 });
 
+test("executeDOMActions rejects empty select on custom combobox without mutating label text", async () => {
+  const document = new FakeDocument();
+  const tripType = new FakeElement("div", { role: "combobox", "aria-label": "Round trip" }, {
+    innerText: "Round trip"
+  });
+  delete tripType.value;
+  document.body.append(tripType);
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "select", stable_key: "div:Round trip", value: "" }
+  ]);
+
+  assert.equal(results.length, 1);
+  assert.equal(results[0].succeeded, false);
+  assert.equal(results[0].message, "Select value is missing");
+  assert.equal(tripType.innerText, "Round trip");
+  assert.equal(tripType.textContent, "Round trip");
+  assert.equal(document.activeElement, null);
+});
+
 test("executeDOMActions replaces contenteditable text for set_value", async () => {
   const { document, messageBody } = fixtureDocument();
   const adapter = await loadAdapter(document);

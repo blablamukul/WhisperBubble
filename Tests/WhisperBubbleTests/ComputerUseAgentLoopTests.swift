@@ -211,6 +211,93 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(observer.captureCount, 2)
     }
 
+    func testFullAccessDoesNotPauseForGoogleFlightsFieldSubmission() async {
+        let setDestination = ComputerUseAgentAction(
+            action: "set_value",
+            elementID: 254,
+            label: "Where to?",
+            text: "Delhi"
+        )
+        let submitDestination = ComputerUseAgentAction(
+            action: "press_key",
+            elementID: 254,
+            label: "Where to? submit",
+            key: "return"
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.googleFlightsObservation(),
+            Self.googleFlightsObservation()
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [setDestination, submitDestination],
+                summary: "",
+                question: "",
+                reason: "Enter Delhi in the destination field and submit the field."
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Destination set", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let result = await loop.start(input: Self.chromeInput("find flights from Pune to Delhi computer bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(executor.executedActions, [[setDestination, submitDestination]])
+    }
+
+    func testEmptySelectActionIsDroppedBeforeTypingIntoFlightsField() async {
+        let emptyTripTypeSelect = ComputerUseAgentAction(
+            action: "select",
+            elementID: 255,
+            label: "Round trip"
+        )
+        let setDestination = ComputerUseAgentAction(
+            action: "set_value",
+            elementID: 254,
+            label: "Where to?",
+            text: "Delhi"
+        )
+        let submitDestination = ComputerUseAgentAction(
+            action: "press_key",
+            elementID: 254,
+            label: "Where to? submit",
+            key: "return"
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.googleFlightsObservation(),
+            Self.googleFlightsObservation()
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [emptyTripTypeSelect, setDestination, submitDestination],
+                summary: "",
+                question: "",
+                reason: "Set up the Google Flights destination field."
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Destination set", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(allowsHighRiskActionsWithoutApproval: true)
+        )
+
+        let result = await loop.start(input: Self.chromeInput("find flights from Pune to Delhi computer bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(executor.executedActions, [[setDestination, submitDestination]])
+    }
+
     func testNativeActionBatchReobservesAfterMutatingClickBeforeTyping() async {
         let newChat = ComputerUseAgentAction(action: "click", elementID: 13, label: "New chat")
         let setPrompt = ComputerUseAgentAction(
@@ -1109,6 +1196,97 @@ final class ComputerUseAgentLoopTests: XCTestCase {
             nearbyText: [],
             formContext: [],
             actions: [.focus, .type, .setValue]
+        )
+    }
+
+    private static func googleFlightsObservation() -> ComputerUseObservation {
+        let destination = ComputerUseWebSemanticNode(
+            id: 254,
+            stableKey: "input:Where to?",
+            role: "combobox",
+            tag: "input",
+            type: "",
+            accessibleName: "Where to?",
+            label: "",
+            placeholder: "",
+            title: "",
+            alt: "",
+            textPreview: "",
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: false,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body input.destination",
+            iframePath: "",
+            shadowPath: "",
+            nearbyText: ["Departure", "Return"],
+            formContext: ["Where from?", "Pune", "Where to?"],
+            actions: [.focus, .select, .pressKey, .type, .setValue]
+        )
+        let tripType = ComputerUseWebSemanticNode(
+            id: 255,
+            stableKey: "div:Round trip",
+            role: "combobox",
+            tag: "div",
+            type: "",
+            accessibleName: "Round trip",
+            label: "",
+            placeholder: "",
+            title: "",
+            alt: "",
+            textPreview: "Round trip",
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: false,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body div.trip-type",
+            iframePath: "",
+            shadowPath: "",
+            nearbyText: [],
+            formContext: [],
+            actions: [.focus, .select, .pressKey]
+        )
+        return Self.observation(
+            webSemantics: ComputerUseWebSemanticObservation(
+                status: .connected,
+                page: ComputerUseWebPage(
+                    url: "https://www.google.com/travel/flights",
+                    title: "Find Cheap Flights Worldwide and Book your Ticket - Google Flights",
+                    isLoading: false,
+                    viewport: ComputerUseWebViewport(
+                        width: 1470,
+                        height: 740,
+                        scrollX: 0,
+                        scrollY: 0,
+                        deviceScaleFactor: 2
+                    )
+                ),
+                activeElementID: nil,
+                nodes: [destination, tripType],
+                visibleText: [
+                    "Flights",
+                    "Where from?",
+                    "Pune",
+                    "Where to?",
+                    "Departure",
+                    "Return",
+                    "Explore"
+                ]
+            )
         )
     }
 }
