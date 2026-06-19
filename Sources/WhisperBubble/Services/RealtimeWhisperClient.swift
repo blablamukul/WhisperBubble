@@ -1,6 +1,6 @@
 import Foundation
 
-final class RealtimeWhisperClient: NSObject, @unchecked Sendable {
+final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked Sendable {
     var onDelta: ((String) -> Void)?
     var onCompleted: ((String) -> Void)?
     var onError: ((String) -> Void)?

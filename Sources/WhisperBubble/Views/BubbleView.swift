@@ -27,7 +27,11 @@ struct BubbleView: View {
                       model.mode.isComputerUseStatusMode {
                 computerUseContent(status: computerUseStatus, metrics: metrics)
             } else {
-                statusContent(previewText: previewText, metrics: metrics)
+                statusContent(
+                    previewText: previewText,
+                    followsLatestTranscript: shouldFollowLatestTranscript,
+                    metrics: metrics
+                )
             }
         }
         .frame(width: metrics.size.width, height: metrics.size.height)
@@ -37,7 +41,15 @@ struct BubbleView: View {
         .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
     }
 
-    private func statusContent(previewText: String, metrics: BubbleMetrics) -> some View {
+    private var shouldFollowLatestTranscript: Bool {
+        !model.transcript.isEmpty && model.mode.prefersLatestTranscriptPreview
+    }
+
+    private func statusContent(
+        previewText: String,
+        followsLatestTranscript: Bool,
+        metrics: BubbleMetrics
+    ) -> some View {
         HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
             SignalGlyph(level: model.level, mode: model.mode)
                 .frame(width: 28, height: 28)
@@ -52,7 +64,7 @@ struct BubbleView: View {
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(.secondary)
                     .lineLimit(metrics.previewLineLimit)
-                    .truncationMode(.tail)
+                    .truncationMode(followsLatestTranscript ? .head : .tail)
                     .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -441,6 +453,17 @@ struct BubbleView: View {
         }
     }
 
+}
+
+private extension BubbleMode {
+    var prefersLatestTranscriptPreview: Bool {
+        switch self {
+        case .listening, .finishing:
+            true
+        default:
+            false
+        }
+    }
 }
 
 private struct ChromeAdapterBadge: View {

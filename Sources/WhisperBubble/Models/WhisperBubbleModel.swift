@@ -254,6 +254,8 @@ final class WhisperBubbleModel: ObservableObject {
     private let audioCapture = AudioCaptureService()
     private let shortcutRecorder = ShortcutRecorder()
     private var realtimeClient: RealtimeWhisperClient?
+    private var realtimeAudioBuffer: RealtimeAudioBuffer?
+    private var realtimeConnectionTask: Task<Void, Never>?
     private var isPushActive = false
     private var isCompleting = false
     private var finishTimer: Timer?
@@ -512,6 +514,7 @@ final class WhisperBubbleModel: ObservableObject {
         isPushActive = true
         finishTimer?.invalidate()
         closeTimer?.invalidate()
+        resetRealtimeStreaming()
 
         isAccessibilityTrusted = accessibilityBridge.isTrusted
         setTranscript("", animated: false)
@@ -537,51 +540,84 @@ final class WhisperBubbleModel: ObservableObject {
             return
         }
 
-        Task { [weak self] in
-            guard let self else { return }
+        let audioBuffer = RealtimeAudioBuffer()
+        let client = RealtimeWhisperClient(
+            config: config,
+            languageCode: currentLanguageCode()
+        )
+        realtimeAudioBuffer = audioBuffer
+        realtimeClient = client
+
+        client.onDelta = { [weak self] delta in
+            Task { @MainActor in
+                self?.appendTranscriptDelta(delta)
+            }
+        }
+
+        client.onCompleted = { [weak self] text in
+            Task { @MainActor in
+                self?.complete(with: text)
+            }
+        }
+
+        client.onError = { [weak self] message in
+            Task { @MainActor in
+                self?.fail(message)
+            }
+        }
+
+        do {
+            try audioCapture.start(
+                onChunk: { [weak audioBuffer] data in
+                    audioBuffer?.append(data)
+                },
+                onLevel: { [weak self] newLevel in
+                    Task { @MainActor in
+                        self?.level = newLevel
+                        self?.bubblePresenter?.update(level: newLevel)
+                    }
+                }
+            )
+            mode = .listening
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        realtimeConnectionTask = Task { [weak self, audioBuffer, client] in
             do {
-                let client = RealtimeWhisperClient(
-                    config: config,
-                    languageCode: currentLanguageCode()
-                )
-                realtimeClient = client
-
-                client.onDelta = { [weak self] delta in
-                    Task { @MainActor in
-                        self?.appendTranscriptDelta(delta)
-                    }
-                }
-
-                client.onCompleted = { [weak self] text in
-                    Task { @MainActor in
-                        self?.complete(with: text)
-                    }
-                }
-
-                client.onError = { [weak self] message in
-                    Task { @MainActor in
-                        self?.fail(message)
-                    }
-                }
-
                 try await client.connect()
-                try audioCapture.start(
-                    onChunk: { [weak client] data in
-                        client?.sendAudio(data)
-                    },
-                    onLevel: { [weak self] newLevel in
-                        Task { @MainActor in
-                            self?.level = newLevel
-                            self?.bubblePresenter?.update(level: newLevel)
+                let attachResult = await MainActor.run { () -> RealtimeAudioBuffer.AttachResult in
+                    guard let self,
+                          self.realtimeAudioBuffer === audioBuffer,
+                          self.realtimeClient === client
+                    else {
+                        return .closed
+                    }
+
+                    let result = audioBuffer.attach(client)
+                    if result.didAttach {
+                        self.mode = self.isPushActive ? .listening : .finishing
+                        if result.didSendCommit {
+                            self.scheduleTranscriptCompletionFallback()
                         }
                     }
-                )
+                    self.realtimeConnectionTask = nil
+                    return result
+                }
 
-                await MainActor.run {
-                    self.mode = .listening
+                if !attachResult.didAttach {
+                    client.disconnect()
                 }
             } catch {
                 await MainActor.run {
+                    guard let self,
+                          self.realtimeAudioBuffer === audioBuffer,
+                          self.realtimeClient === client
+                    else {
+                        return
+                    }
+                    self.realtimeConnectionTask = nil
                     self.fail(error.localizedDescription)
                 }
             }
@@ -596,19 +632,15 @@ final class WhisperBubbleModel: ObservableObject {
             ? .editBeforeInsert
             : .insertImmediately
         mode = .finishing
-        realtimeClient?.commit()
-
-        finishTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.complete(with: self?.transcript ?? "")
-            }
+        if realtimeAudioBuffer?.requestCommit() == true {
+            scheduleTranscriptCompletionFallback()
         }
     }
 
     func shutdown() {
         shortcutRecorder.stop()
         audioCapture.stop()
-        realtimeClient?.disconnect()
+        resetRealtimeStreaming()
         completionTask?.cancel()
         completionTask = nil
         activeComputerUseTask?.cancel()
@@ -745,8 +777,7 @@ final class WhisperBubbleModel: ObservableObject {
                 accessibilityBridge.undoLastAction()
                 setTranscript("", animated: false)
                 mode = .undone
-                realtimeClient?.disconnect()
-                realtimeClient = nil
+                resetRealtimeStreaming()
                 scheduleClose()
                 return
             }
@@ -754,8 +785,7 @@ final class WhisperBubbleModel: ObservableObject {
             if command.action == .cancelToClipboard, command.text.isEmpty {
                 setTranscript("", animated: false)
                 mode = .cancelled
-                realtimeClient?.disconnect()
-                realtimeClient = nil
+                resetRealtimeStreaming()
                 scheduleClose()
                 return
             }
@@ -767,8 +797,7 @@ final class WhisperBubbleModel: ObservableObject {
                     finalAction: command.action
                 )
                 if didRevise {
-                    realtimeClient?.disconnect()
-                    realtimeClient = nil
+                    resetRealtimeStreaming()
                     scheduleClose()
                     return
                 }
@@ -802,16 +831,14 @@ final class WhisperBubbleModel: ObservableObject {
                 guard await performFormFill(plan.fields, candidates: candidates) else {
                     return
                 }
-                realtimeClient?.disconnect()
-                realtimeClient = nil
+                resetRealtimeStreaming()
                 scheduleClose(after: 1.1)
                 return
             }
 
             if command.action == .controlApp {
                 if performLocalComputerUseShortcut(command.text) {
-                    realtimeClient?.disconnect()
-                    realtimeClient = nil
+                    resetRealtimeStreaming()
                     scheduleClose(after: 1.1)
                     return
                 }
@@ -864,8 +891,7 @@ final class WhisperBubbleModel: ObservableObject {
                 }
                 activeComputerUseTask = nil
                 if handleComputerUseLoopResult(result, loop: loop) {
-                    realtimeClient?.disconnect()
-                    realtimeClient = nil
+                    resetRealtimeStreaming()
                     scheduleClose(after: 1.1)
                 }
                 return
@@ -874,8 +900,7 @@ final class WhisperBubbleModel: ObservableObject {
             if command.action.allowsEmptyText, command.text.isEmpty {
                 setTranscript("", animated: false)
                 perform(command.action, with: "")
-                realtimeClient?.disconnect()
-                realtimeClient = nil
+                resetRealtimeStreaming()
                 scheduleClose()
                 return
             }
@@ -890,8 +915,7 @@ final class WhisperBubbleModel: ObservableObject {
             setTranscript(outputText, animated: true)
             if shouldEditBeforeInsert(for: command.action) {
                 presentEditableTranscript(outputText, action: command.action)
-                realtimeClient?.disconnect()
-                realtimeClient = nil
+                resetRealtimeStreaming()
                 return
             }
             perform(command.action, with: outputText)
@@ -900,20 +924,37 @@ final class WhisperBubbleModel: ObservableObject {
             return
         }
 
-        realtimeClient?.disconnect()
-        realtimeClient = nil
+        resetRealtimeStreaming()
         scheduleClose()
     }
 
     private func fail(_ message: String, closeDelay: TimeInterval = 2.2) {
+        finishTimer?.invalidate()
         audioCapture.stop()
-        realtimeClient?.disconnect()
-        realtimeClient = nil
+        resetRealtimeStreaming()
         isPushActive = false
         activeComputerUseTask = nil
         mode = .failed(message)
         bubblePresenter?.show(near: pendingFocusedFrame, level: level)
         scheduleClose(after: closeDelay)
+    }
+
+    private func scheduleTranscriptCompletionFallback() {
+        finishTimer?.invalidate()
+        finishTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.complete(with: self?.transcript ?? "")
+            }
+        }
+    }
+
+    private func resetRealtimeStreaming() {
+        realtimeAudioBuffer?.close()
+        realtimeAudioBuffer = nil
+        realtimeConnectionTask?.cancel()
+        realtimeConnectionTask = nil
+        realtimeClient?.disconnect()
+        realtimeClient = nil
     }
 
     private func scheduleClose(after delay: TimeInterval = 0.8) {
@@ -927,6 +968,7 @@ final class WhisperBubbleModel: ObservableObject {
     }
 
     private func resetAfterClose() {
+        resetRealtimeStreaming()
         mode = .idle
         setTranscript("", animated: false)
         editableTranscript = ""
@@ -1178,8 +1220,7 @@ final class WhisperBubbleModel: ObservableObject {
         computerUseStatus = nil
         computerUseResult = nil
         audioCapture.stop()
-        realtimeClient?.disconnect()
-        realtimeClient = nil
+        resetRealtimeStreaming()
         isPushActive = false
         setTranscript("Computer use stopped", animated: true)
         mode = .cancelled
@@ -1562,8 +1603,7 @@ final class WhisperBubbleModel: ObservableObject {
             )
             mode = .awaitingApproval
             updateComputerUseVisualSurfaces(adapter: computerUseStatus?.adapter)
-            realtimeClient?.disconnect()
-            realtimeClient = nil
+            resetRealtimeStreaming()
             return false
         case .browserHostApprovalRequired:
             guard let approval = result.browserHostApproval else {
@@ -1586,8 +1626,7 @@ final class WhisperBubbleModel: ObservableObject {
             )
             mode = .awaitingApproval
             updateComputerUseVisualSurfaces(adapter: .chromeExtension)
-            realtimeClient?.disconnect()
-            realtimeClient = nil
+            resetRealtimeStreaming()
             return false
         case .askUser:
             finishComputerUseBrowserSession()
@@ -1616,8 +1655,7 @@ final class WhisperBubbleModel: ObservableObject {
     private func blockComputerUse(_ message: String) {
         finishComputerUseBrowserSession()
         audioCapture.stop()
-        realtimeClient?.disconnect()
-        realtimeClient = nil
+        resetRealtimeStreaming()
         isPushActive = false
         pendingComputerUseApproval = nil
         pendingBrowserHostApproval = nil
