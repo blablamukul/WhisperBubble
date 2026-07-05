@@ -9,6 +9,7 @@ enum DictationAction: Equatable {
     case clearField
     case fillFormFields
     case controlApp
+    case askQuestion
     case copyOnly
     case cancelToClipboard
     case undoLastInsert
@@ -29,6 +30,8 @@ enum DictationAction: Equatable {
             "Filled Form"
         case .controlApp:
             "Controlled App"
+        case .askQuestion:
+            "Answered"
         case .copyOnly:
             "Copied"
         case .cancelToClipboard:
@@ -49,11 +52,64 @@ struct DictationCommandResult: Equatable {
     let allowsLastInsertRevisionFallback: Bool
 }
 
+struct DictationCommandFeedback: Equatable {
+    let title: String
+    let systemImage: String
+}
+
 enum DictationCommandParser {
+    static func incrementalFeedback(
+        for transcript: String,
+        commandsEnabled: Bool,
+        commandWord: String,
+        voiceSnippets: [VoiceSnippet] = []
+    ) -> DictationCommandFeedback? {
+        let result = parse(
+            transcript,
+            commandsEnabled: commandsEnabled,
+            commandWord: commandWord,
+            voiceSnippets: voiceSnippets
+        )
+        guard result.usedCommand else { return nil }
+
+        if result.wantsSelectionRewrite || result.requestedMode != nil {
+            return DictationCommandFeedback(title: rewriteFeedbackTitle(for: result.requestedMode), systemImage: "wand.and.sparkles")
+        }
+
+        switch result.action {
+        case .insert:
+            if !voiceSnippets.isEmpty, !result.text.isEmpty {
+                return DictationCommandFeedback(title: "Snippet", systemImage: "text.quote")
+            }
+            return DictationCommandFeedback(title: "Command word", systemImage: "command")
+        case .insertAndSubmit:
+            return DictationCommandFeedback(title: "Return after insert", systemImage: "return")
+        case .insertAndAdvanceField, .moveToNextField:
+            return DictationCommandFeedback(title: "Next field", systemImage: "arrow.forward.to.line")
+        case .moveToPreviousField:
+            return DictationCommandFeedback(title: "Previous field", systemImage: "arrow.backward.to.line")
+        case .clearField:
+            return DictationCommandFeedback(title: "Clear field", systemImage: "delete.left")
+        case .fillFormFields:
+            return DictationCommandFeedback(title: "Fill form", systemImage: "list.bullet.rectangle.portrait")
+        case .controlApp:
+            return DictationCommandFeedback(title: "Computer use", systemImage: "cursorarrow.click.2")
+        case .askQuestion:
+            return DictationCommandFeedback(title: "Ask", systemImage: "sparkles")
+        case .copyOnly:
+            return DictationCommandFeedback(title: "Copy only", systemImage: "doc.on.doc")
+        case .cancelToClipboard:
+            return DictationCommandFeedback(title: "Copy instead", systemImage: "doc.on.clipboard")
+        case .undoLastInsert:
+            return DictationCommandFeedback(title: "Undo last insert", systemImage: "arrow.uturn.backward")
+        }
+    }
+
     static func parse(
         _ transcript: String,
         commandsEnabled: Bool,
-        commandWord: String
+        commandWord: String,
+        voiceSnippets: [VoiceSnippet] = []
     ) -> DictationCommandResult {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard commandsEnabled, !trimmed.isEmpty else {
@@ -79,6 +135,18 @@ enum DictationCommandParser {
             )
         }
 
+        let askSuffixes = [
+            ["ask", token],
+            ["question", token]
+        ]
+        for suffix in askSuffixes where hasSuffix(suffix, in: trimmed) {
+            return result(
+                text: removingSuffix(suffix.count, from: trimmed),
+                action: .askQuestion,
+                usedCommand: true
+            )
+        }
+
         let computerUseSuffixes = [
             ["computer", token],
             ["control", token],
@@ -90,6 +158,25 @@ enum DictationCommandParser {
             return result(
                 text: removingSuffix(suffix.count, from: trimmed),
                 action: .controlApp,
+                usedCommand: true
+            )
+        }
+
+        if hasSuffix(["computer"], in: trimmed), normalizedWords(in: trimmed).count > 1 {
+            let textWithoutComputerSuffix = removingSuffix(1, from: trimmed)
+            if looksLikeComputerUseInstruction(textWithoutComputerSuffix) {
+                return result(
+                    text: textWithoutComputerSuffix,
+                    action: .controlApp,
+                    usedCommand: true
+                )
+            }
+        }
+
+        if let snippet = matchingSnippet(in: trimmed, commandWord: token, snippets: voiceSnippets) {
+            return result(
+                text: snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines),
+                action: .insert,
                 usedCommand: true
             )
         }
@@ -106,6 +193,7 @@ enum DictationCommandParser {
         }
 
         let commandPatterns: [([String], DictationAction)] = [
+            (["do", "it", token], .controlApp),
             (["enter", token], .insertAndSubmit),
             (["send", token], .insertAndSubmit),
             (["submit", token], .insertAndSubmit),
@@ -305,6 +393,25 @@ enum DictationCommandParser {
         )
     }
 
+    private static func rewriteFeedbackTitle(for mode: DictationMode?) -> String {
+        switch mode {
+        case .polished:
+            return "Polish rewrite"
+        case .bullets:
+            return "Bullet rewrite"
+        case .emailReply:
+            return "Reply rewrite"
+        case .codeComment:
+            return "Code rewrite"
+        case .rewriteSelection:
+            return "Rewrite selection"
+        case .automatic, .raw:
+            return "Rewrite"
+        case nil:
+            return "Rewrite"
+        }
+    }
+
     private static func hasSuffix(_ suffix: [String], in text: String) -> Bool {
         let words = normalizedWords(in: text)
         guard words.count >= suffix.count else { return false }
@@ -322,14 +429,70 @@ enum DictationCommandParser {
     private static func normalizedWords(in text: String) -> [String] {
         text.split { $0.isWhitespace }
             .map { word in
-                word.lowercased()
+                normalizedSpokenAlias(
+                    word.lowercased()
                     .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                )
             }
             .filter { !$0.isEmpty }
     }
 
+    private static func normalizedSpokenAlias(_ word: String) -> String {
+        switch word {
+        case "babul", "babal", "babble", "bubel", "buble", "बबल":
+            return "bubble"
+        case "asked", "आस्क", "अस्क":
+            return "ask"
+        case "कंप्यूटर":
+            return "computer"
+        case "कंट्रोल":
+            return "control"
+        case "एक्शन":
+            return "action"
+        case "एजेंट":
+            return "agent"
+        case "स्क्रॉल":
+            return "scroll"
+        case "ओपन":
+            return "open"
+        case "क्लिक":
+            return "click"
+        case "सेलेक्ट":
+            return "select"
+        case "टाइप":
+            return "type"
+        case "डाउन":
+            return "down"
+        default:
+            return word
+        }
+    }
+
     private static func normalizedCommandWord(_ text: String) -> String {
         normalizedWords(in: text).first ?? ""
+    }
+
+    private static func matchingSnippet(
+        in text: String,
+        commandWord token: String,
+        snippets: [VoiceSnippet]
+    ) -> VoiceSnippet? {
+        guard !token.isEmpty else { return nil }
+        let words = normalizedWords(in: text)
+        guard words.last == token else { return nil }
+
+        for snippet in snippets {
+            let triggerWords = normalizedWords(in: snippet.trigger)
+            guard !triggerWords.isEmpty,
+                  words.count == triggerWords.count + 1,
+                  Array(words.dropLast()) == triggerWords,
+                  !snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                continue
+            }
+            return snippet
+        }
+        return nil
     }
 
     private static func removingStandaloneWord(_ word: String, from text: String) -> String {

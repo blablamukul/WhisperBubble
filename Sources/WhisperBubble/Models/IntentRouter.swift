@@ -13,6 +13,7 @@ enum IntentKind: String, Codable, Equatable, CaseIterable {
     case localAction = "local_action"
     case fillForm = "fill_form"
     case computerUse = "computer_use"
+    case question
     case lastInsertRevision = "last_insert_revision"
     case copyOnly = "copy_only"
     case cancel
@@ -101,6 +102,7 @@ struct IntentRouteRequest: Equatable {
     let visibleControls: [ComputerUseControlDescriptor]
     let appName: String?
     let bundleIdentifier: String?
+    var voiceSnippets: [VoiceSnippet] = []
 }
 
 struct IntentRoutingResult: Equatable {
@@ -147,6 +149,10 @@ enum IntentRouter {
         }
         if hasSuffix([token], words: words),
            let first = words.dropLast().first,
+           computerUseLeadingVerbs.contains(first) {
+            return true
+        }
+        if let first = words.first,
            computerUseLeadingVerbs.contains(first) {
             return true
         }
@@ -228,7 +234,8 @@ enum IntentRouter {
         let commandResult = DictationCommandParser.parse(
             request.transcript,
             commandsEnabled: commandsEnabled,
-            commandWord: request.commandWord
+            commandWord: request.commandWord,
+            voiceSnippets: request.voiceSnippets
         )
 
         var decision = decision(from: commandResult, request: request)
@@ -281,6 +288,27 @@ enum IntentRouter {
             )
         }
 
+        if looksLikeImplicitQuestion(words, request: request) {
+            let question = request.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let questionDecision = IntentDecision(
+                kind: .question,
+                contentText: question,
+                instruction: question,
+                afterInsert: .none,
+                localAction: .none,
+                targetHint: "",
+                risk: .low,
+                requiresConfirmation: false,
+                confidence: 0.78,
+                reason: "Interrogative utterance outside a focused text field."
+            )
+            return IntentRoutingResult(
+                command: command(from: questionDecision),
+                decision: questionDecision,
+                source: .deterministic
+            )
+        }
+
         return IntentRoutingResult(command: commandResult, decision: decision, source: .deterministic)
     }
 
@@ -308,14 +336,47 @@ enum IntentRouter {
             return true
         }
 
-        if !request.visibleControls.isEmpty,
-           let first = words.first,
-           computerUseLeadingVerbs.contains(first),
-           !looksLikeLiteralDictation(words, appName: request.appName) {
+        if shouldRouteImplicitComputerUseToLLM(
+            transcript: request.transcript,
+            visibleControls: request.visibleControls
+        ) {
+            return true
+        }
+
+        if looksLikeImplicitQuestion(words, request: request) {
             return true
         }
 
         return false
+    }
+
+    static func shouldRouteImplicitComputerUseToLLM(
+        transcript: String,
+        visibleControls: [ComputerUseControlDescriptor]
+    ) -> Bool {
+        let words = normalizedWords(in: transcript)
+        guard let first = words.first,
+              computerUseLeadingVerbs.contains(first),
+              !visibleControls.isEmpty
+        else {
+            return false
+        }
+
+        let objectTokens = words
+            .dropFirst()
+            .filter { !computerUseObjectStopWords.contains($0) }
+        guard !objectTokens.isEmpty else { return false }
+
+        return visibleControls.contains { control in
+            let controlTokens = Set(
+                normalizedWords(
+                    in: ([control.label, control.valuePreview ?? ""] + control.nearbyText)
+                        .joined(separator: " ")
+                )
+                .filter { !computerUseObjectStopWords.contains($0) }
+            )
+            return objectTokens.contains { controlTokens.contains($0) }
+        }
     }
 
     private static func canApplyLLMDecision(
@@ -325,7 +386,7 @@ enum IntentRouter {
         guard decision.confidence >= 0.62 else { return false }
 
         switch decision.kind {
-        case .insert, .rewriteInsert, .copyOnly, .cancel, .undo, .localAction:
+        case .insert, .rewriteInsert, .copyOnly, .cancel, .undo, .localAction, .question:
             return true
         case .rewriteSelection:
             return true
@@ -420,6 +481,10 @@ enum IntentRouter {
             contentText = ""
             risk = policyRisk(forComputerUse: command.text)
             requiresConfirmation = risk == .high
+        case .askQuestion:
+            kind = .question
+            contentText = command.text
+            instruction = command.text
         case .copyOnly:
             kind = .copyOnly
             localAction = .copy
@@ -502,6 +567,11 @@ enum IntentRouter {
                 text: decision.instruction.nilIfEmpty ?? decision.contentText,
                 action: .controlApp
             )
+        case .question:
+            return result(
+                text: decision.instruction.nilIfEmpty ?? decision.contentText,
+                action: .askQuestion
+            )
         case .lastInsertRevision:
             return result(
                 text: decision.instruction.nilIfEmpty ?? decision.contentText,
@@ -567,21 +637,6 @@ enum IntentRouter {
             && words.contains { ["form", "field", "fields"].contains($0) }
     }
 
-    private static func looksLikeLiteralDictation(_ words: [String], appName: String?) -> Bool {
-        if words.prefix(2) == ["click", "fraud"] {
-            return true
-        }
-        if words.contains("words") || words.contains("word") {
-            return true
-        }
-        if let appName,
-           ["notes", "xcode"].contains(appName.lowercased()),
-           !words.contains("bubble") {
-            return true
-        }
-        return false
-    }
-
     private static func hasCommandWordSuffix(_ request: IntentRouteRequest, suffix: String? = nil) -> Bool {
         let words = normalizedWords(in: request.transcript)
         let token = normalizedCommandWord(request.commandWord)
@@ -606,6 +661,28 @@ enum IntentRouter {
         request.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    private static func looksLikeImplicitQuestion(_ words: [String], request: IntentRouteRequest) -> Bool {
+        guard let first = words.first,
+              interrogativeOpeners.contains(first),
+              !focusedRoleLooksEditable(request.focusedRole)
+        else {
+            return false
+        }
+
+        return !shouldRouteImplicitComputerUseToLLM(
+            transcript: request.transcript,
+            visibleControls: request.visibleControls
+        )
+    }
+
+    private static func focusedRoleLooksEditable(_ role: String?) -> Bool {
+        guard let role = role?.lowercased() else { return false }
+        return role.contains("textfield")
+            || role.contains("textarea")
+            || role.contains("combobox")
+            || role.contains("searchfield")
+    }
+
     private static func hasSuffix(_ suffix: [String], words: [String]) -> Bool {
         guard !suffix.isEmpty, words.count >= suffix.count else { return false }
         return Array(words.suffix(suffix.count)) == suffix
@@ -614,10 +691,43 @@ enum IntentRouter {
     private static func normalizedWords(in text: String) -> [String] {
         text.split { $0.isWhitespace }
             .map { word in
-                word.lowercased()
+                normalizedSpokenAlias(
+                    word.lowercased()
                     .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                )
             }
             .filter { !$0.isEmpty }
+    }
+
+    private static func normalizedSpokenAlias(_ word: String) -> String {
+        switch word {
+        case "babul", "babal", "babble", "bubel", "buble", "बबल":
+            return "bubble"
+        case "asked", "आस्क", "अस्क":
+            return "ask"
+        case "कंप्यूटर":
+            return "computer"
+        case "कंट्रोल":
+            return "control"
+        case "एक्शन":
+            return "action"
+        case "एजेंट":
+            return "agent"
+        case "स्क्रॉल":
+            return "scroll"
+        case "ओपन":
+            return "open"
+        case "क्लिक":
+            return "click"
+        case "सेलेक्ट":
+            return "select"
+        case "टाइप":
+            return "type"
+        case "डाउन":
+            return "down"
+        default:
+            return word
+        }
     }
 
     private static func normalizedCommandWord(_ text: String) -> String {
@@ -634,6 +744,16 @@ enum IntentRouter {
         "click", "press", "tap", "select", "choose", "open", "close",
         "focus", "scroll", "check", "uncheck", "toggle", "type",
         "fill", "set", "pick", "delete", "go", "book"
+    ]
+
+    private static let computerUseObjectStopWords: Set<String> = [
+        "a", "an", "the", "to", "on", "in", "into", "this", "that",
+        "button", "field", "menu", "item", "option", "control", "link"
+    ]
+
+    private static let interrogativeOpeners: Set<String> = [
+        "what", "why", "how", "when", "who", "where", "can", "does",
+        "do", "is", "are", "should", "would", "could", "will"
     ]
 
     private static func log(_ result: IntentRoutingResult) {

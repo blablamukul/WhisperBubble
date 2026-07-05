@@ -21,7 +21,8 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("Speech")
             ]
         ),
         .executableTarget(

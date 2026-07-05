@@ -9,6 +9,14 @@ class FakeEvent {
     this.type = type;
     this.bubbles = Boolean(options.bubbles);
     this.cancelable = Boolean(options.cancelable);
+    this.composed = Boolean(options.composed);
+    this.defaultPrevented = false;
+  }
+
+  preventDefault() {
+    if (this.cancelable) {
+      this.defaultPrevented = true;
+    }
   }
 }
 
@@ -25,6 +33,29 @@ class FakeKeyboardEvent extends FakeEvent {
     super(type, options);
     this.key = options.key || "";
     this.code = options.code || "";
+  }
+}
+
+class FakeMouseEvent extends FakeEvent {
+  constructor(type, options = {}) {
+    super(type, options);
+    this.view = options.view || null;
+    this.detail = options.detail || 0;
+    this.clientX = options.clientX || 0;
+    this.clientY = options.clientY || 0;
+    this.screenX = options.screenX || 0;
+    this.screenY = options.screenY || 0;
+    this.button = options.button || 0;
+    this.buttons = options.buttons || 0;
+  }
+}
+
+class FakePointerEvent extends FakeMouseEvent {
+  constructor(type, options = {}) {
+    super(type, options);
+    this.pointerId = options.pointerId || 0;
+    this.pointerType = options.pointerType || "";
+    this.isPrimary = Boolean(options.isPrimary);
   }
 }
 
@@ -54,6 +85,7 @@ class FakeElement {
     };
     this.options = options.options || [];
     this.onClick = options.onClick || null;
+    this.onEvent = options.onEvent || null;
   }
 
   get id() {
@@ -108,6 +140,9 @@ class FakeElement {
 
   dispatchEvent(event) {
     this.events.push(event);
+    if (this.onEvent) {
+      this.onEvent(event, this);
+    }
     return true;
   }
 
@@ -225,6 +260,8 @@ async function loadAdapter(document) {
   globalThis.Event = FakeEvent;
   globalThis.InputEvent = FakeInputEvent;
   globalThis.KeyboardEvent = FakeKeyboardEvent;
+  globalThis.MouseEvent = FakeMouseEvent;
+  globalThis.PointerEvent = FakePointerEvent;
   globalThis.location = { href: "https://example.test/form" };
   globalThis.window = {
     CSS: { escape: (value) => String(value).replace(/"/g, "\\\"") },
@@ -399,6 +436,39 @@ test("executeDOMActions updates values, select fields, and checkbox state with D
   assert.ok(country.events.some((event) => event.type === "change"));
 });
 
+test("executeDOMActions activates custom click targets with pointer and mouse events", async () => {
+  const document = new FakeDocument();
+  let pointerActivated = false;
+  const blankDocument = new FakeElement(
+    "div",
+    { role: "option", "aria-label": "Blank document" },
+    {
+      innerText: "Blank document",
+      onEvent(event) {
+        if (event.type === "pointerdown") {
+          pointerActivated = true;
+        }
+      }
+    }
+  );
+  document.body.append(blankDocument);
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "click", stable_key: "div:Blank document" }
+  ]);
+
+  assert.deepEqual(results.map((result) => result.succeeded), [true]);
+  assert.equal(pointerActivated, true);
+  assert.equal(blankDocument.clicked, true);
+  assert.deepEqual(
+    blankDocument.events
+      .map((event) => event.type)
+      .filter((type) => ["pointerdown", "mousedown", "pointerup", "mouseup"].includes(type)),
+    ["pointerdown", "mousedown", "pointerup", "mouseup"]
+  );
+});
+
 test("executeDOMActions rejects empty select on custom combobox without mutating label text", async () => {
   const document = new FakeDocument();
   const tripType = new FakeElement("div", { role: "combobox", "aria-label": "Round trip" }, {
@@ -433,6 +503,37 @@ test("executeDOMActions replaces contenteditable text for set_value", async () =
   assert.equal(messageBody.innerText, "Final draft");
   assert.equal(messageBody.textContent, "Final draft");
   assert.ok(messageBody.events.some((event) => event.type === "input"));
+});
+
+test("executeDOMActions accepts rich-editor typing when DOM text renders asynchronously", async () => {
+  const document = new FakeDocument();
+  let pointerActivated = false;
+  const editor = new FakeElement(
+    "div",
+    { "aria-label": "Document content", contenteditable: "true", role: "textbox" },
+    {
+      innerText: "",
+      onEvent(event) {
+        if (event.type === "pointerdown") {
+          pointerActivated = true;
+        }
+      }
+    }
+  );
+  delete editor.value;
+  document.body.append(editor);
+  document.execCommand = (command) => command === "insertText";
+  const adapter = await loadAdapter(document);
+
+  const results = await adapter.executeDOMActions([
+    { action: "type", stable_key: "div:Document content", text: "Draft text for an editor surface" }
+  ]);
+
+  assert.deepEqual(results.map((result) => result.succeeded), [true]);
+  assert.equal(pointerActivated, true);
+  assert.equal(document.activeElement, editor);
+  assert.equal(editor.innerText, "");
+  assert.ok(editor.events.some((event) => event.type === "input"));
 });
 
 test("executeDOMActions stops after first failed target lookup", async () => {

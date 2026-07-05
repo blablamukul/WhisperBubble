@@ -15,6 +15,35 @@ transcription fails, run:
 ./script/probe_realtime.mjs
 ```
 
+## Always Uses Offline Transcription After Install
+
+First verify the local proxy is actually reachable at:
+
+```text
+http://127.0.0.1:37373/openai/v1
+```
+
+Then confirm `~/.codex/config.toml` still points WhisperBubble at that proxy,
+either through `experimental_realtime_ws_base_url` or the selected provider's
+`base_url`. The app reloads this file during health checks and before each
+dictation, so a corrected config should not require reinstalling the app.
+
+If the proxy is reachable but realtime still falls back to offline
+transcription, inspect the recent app logs:
+
+```bash
+/usr/bin/log show --style compact --last 5m --predicate 'process == "WhisperBubble"' | rg 'Realtime|realtime|fallback|offline|unsupported|prompt|Unknown parameter'
+```
+
+The realtime session payload must not include an unsupported transcription
+`prompt` parameter. WhisperBubble handles English/Devanagari cleanup after the
+final transcript instead. After changing local source, reinstall the current app
+bundle with:
+
+```bash
+./script/build_and_run.sh install-run
+```
+
 ## Accessibility Looks Granted But App Complains
 
 macOS permissions are tied to the signed app identity and bundle path. During

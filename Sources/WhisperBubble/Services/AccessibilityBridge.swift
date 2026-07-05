@@ -1,11 +1,64 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import Carbon
 import OSLog
 
 private let accessibilityLogger = Logger(
     subsystem: "com.mukul.WhisperBubble",
     category: "Accessibility"
 )
+
+enum TextInsertionStrategy: Equatable {
+    case accessibilityValue
+    case pasteboard
+}
+
+struct TextInsertionResult: Equatable {
+    enum Status: Equatable {
+        case inserted(verified: Bool)
+        case copiedInstead
+        case failed
+    }
+
+    let status: Status
+    let strategy: TextInsertionStrategy?
+    let message: String
+
+    var inserted: Bool {
+        if case .inserted = status {
+            return true
+        }
+        return false
+    }
+
+    var copiedInstead: Bool {
+        status == .copiedInstead
+    }
+
+    static func inserted(strategy: TextInsertionStrategy, verified: Bool) -> TextInsertionResult {
+        TextInsertionResult(status: .inserted(verified: verified), strategy: strategy, message: "Inserted")
+    }
+
+    static func copiedInstead(_ message: String) -> TextInsertionResult {
+        TextInsertionResult(status: .copiedInstead, strategy: nil, message: message)
+    }
+
+    static func failed(_ message: String, strategy: TextInsertionStrategy? = nil) -> TextInsertionResult {
+        TextInsertionResult(status: .failed, strategy: strategy, message: message)
+    }
+}
+
+enum TextInsertionPlanner {
+    static func strategies(
+        canUseAccessibilityValue: Bool,
+        secureEventInputEnabled: Bool
+    ) -> [TextInsertionStrategy] {
+        if canUseAccessibilityValue {
+            return secureEventInputEnabled ? [.accessibilityValue] : [.accessibilityValue, .pasteboard]
+        }
+        return secureEventInputEnabled ? [] : [.pasteboard]
+    }
+}
 
 @MainActor
 final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecuting {
@@ -440,9 +493,16 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         return trimmed.isEmpty ? nil : selectedText
     }
 
+    var secureEventInputActive: Bool {
+        Self.isSecureEventInputEnabled
+    }
+
     func selectedTextUsingClipboardFallback() async -> String? {
         if let selectedText = selectedText() {
             return selectedText
+        }
+        guard !Self.isSecureEventInputEnabled else {
+            return nil
         }
 
         let pasteboard = NSPasteboard.general
@@ -469,30 +529,106 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     func insert(_ text: String, submit: Bool = false, advanceField: Bool = false) {
-        guard !text.isEmpty else { return }
+        Task {
+            _ = await insertText(text, submit: submit, advanceField: advanceField)
+        }
+    }
 
+    func insertText(
+        _ text: String,
+        submit: Bool = false,
+        advanceField: Bool = false,
+        preferredElement: AXUIElement? = nil
+    ) async -> TextInsertionResult {
+        guard !text.isEmpty else {
+            return .failed("No text to insert.")
+        }
+
+        let target = preferredElement.flatMap { isTextTarget($0) ? $0 : nil }
+            ?? focusedTextElement()
+        let canUseAXValue = target.map(canInsertWithAccessibilityValue) ?? false
+        let secureInput = Self.isSecureEventInputEnabled
+        let strategies = TextInsertionPlanner.strategies(
+            canUseAccessibilityValue: canUseAXValue,
+            secureEventInputEnabled: secureInput
+        )
+
+        for strategy in strategies {
+            switch strategy {
+            case .accessibilityValue:
+                guard let target,
+                      insertWithAccessibilityValue(text, on: target)
+                else {
+                    continue
+                }
+                if submit || advanceField {
+                    guard !secureInput else {
+                        MetricsStore.shared.increment(MetricKey.secureInputHit)
+                        MetricsStore.shared.increment(MetricKey.insertStrategyAccessibility)
+                        MetricsStore.shared.increment(MetricKey.insertVerifyPass)
+                        return .inserted(strategy: .accessibilityValue, verified: true)
+                    }
+                    postDeferredFollowUpKeys(submit: submit, advanceField: advanceField)
+                }
+                MetricsStore.shared.increment(MetricKey.insertStrategyAccessibility)
+                MetricsStore.shared.increment(MetricKey.insertVerifyPass)
+                return .inserted(strategy: .accessibilityValue, verified: true)
+            case .pasteboard:
+                let pasteResult = await pasteUsingPasteboard(text, submit: submit, advanceField: advanceField)
+                if pasteResult.inserted {
+                    return pasteResult
+                }
+                if let target,
+                   canUseAXValue,
+                   insertWithAccessibilityValue(text, on: target) {
+                    MetricsStore.shared.increment(MetricKey.insertStrategyAccessibility)
+                    MetricsStore.shared.increment(MetricKey.insertVerifyPass)
+                    return .inserted(strategy: .accessibilityValue, verified: true)
+                }
+            }
+        }
+
+        copyToClipboard(text)
+        if secureInput {
+            MetricsStore.shared.increment(MetricKey.secureInputHit)
+            return .copiedInstead("Secure field - copied instead")
+        }
+        MetricsStore.shared.increment(MetricKey.insertVerifyFail)
+        return .failed("Insert may not have landed - text is on your clipboard")
+    }
+
+    private func pasteUsingPasteboard(
+        _ text: String,
+        submit: Bool,
+        advanceField: Bool
+    ) async -> TextInsertionResult {
+        guard !Self.isSecureEventInputEnabled else {
+            copyToClipboard(text)
+            MetricsStore.shared.increment(MetricKey.secureInputHit)
+            return .copiedInstead("Secure field - copied instead")
+        }
+
+        let target = focusedTextElement()
         let pasteboard = NSPasteboard.general
         let snapshot = PasteboardSnapshot.capture(from: pasteboard)
 
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        writeTransientText(text, to: pasteboard)
         postCommandV()
+        postDeferredFollowUpKeys(submit: submit, advanceField: advanceField)
 
-        if submit {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
-                Self.postReturn()
-            }
-        }
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        let verified = target.flatMap { verifyInsertedText(text, in: $0) }
+        snapshot.restore(to: pasteboard)
 
-        if advanceField {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
-                Self.postTab()
-            }
+        if let verified {
+            MetricsStore.shared.increment(MetricKey.insertStrategyPasteboard)
+            MetricsStore.shared.increment(verified ? MetricKey.insertVerifyPass : MetricKey.insertVerifyFail)
+            return verified
+                ? .inserted(strategy: .pasteboard, verified: true)
+                : .failed("Paste verification failed.", strategy: .pasteboard)
         }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            snapshot.restore(to: pasteboard)
-        }
+        MetricsStore.shared.increment(MetricKey.insertStrategyPasteboard)
+        return .inserted(strategy: .pasteboard, verified: false)
     }
 
     func moveToNextField() {
@@ -540,9 +676,9 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         for (index, value) in cleaned.enumerated() {
             let baseDelay = stepDelay * TimeInterval(index)
             DispatchQueue.main.asyncAfter(deadline: .now() + baseDelay) { [weak self] in
-                pasteboard.clearContents()
-                pasteboard.setString(value, forType: .string)
-                self?.postCommandV()
+                guard let self else { return }
+                self.writeTransientText(value, to: pasteboard)
+                self.postCommandV()
 
                 if index < cleaned.count - 1 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
@@ -634,7 +770,8 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             if let target {
                 return await type(action.primaryText, into: target)
             }
-            await Self.postUnicodeText(action.primaryText)
+            insert(action.primaryText)
+            try? await Task.sleep(nanoseconds: 420_000_000)
             return true
         case "set_value":
             guard let target,
@@ -903,8 +1040,30 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     func copyToClipboard(_ text: String) {
         guard !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
+        writeTransientText(text, to: pasteboard)
+    }
+
+    private func writeTransientText(_ text: String, to pasteboard: NSPasteboard) {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: .transient)
+        item.setString(Bundle.main.bundleIdentifier ?? "com.mukul.WhisperBubble", forType: .sourceBundleIdentifier)
+        pasteboard.writeObjects([item])
+    }
+
+    private func postDeferredFollowUpKeys(submit: Bool, advanceField: Bool) {
+        if submit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                Self.postReturn()
+            }
+        }
+
+        if advanceField {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                Self.postTab()
+            }
+        }
     }
 
     func undoLastAction() {
@@ -944,6 +1103,7 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     private static func postKey(keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard !isSecureEventInputEnabled else { return }
         let source = CGEventSource(stateID: .combinedSessionState)
         let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)
         let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
@@ -951,6 +1111,10 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         keyUp?.flags = flags
         keyDown?.post(tap: .cghidEventTap)
         keyUp?.post(tap: .cghidEventTap)
+    }
+
+    private static var isSecureEventInputEnabled: Bool {
+        IsSecureEventInputEnabled()
     }
 
     private static func postUnicodeText(_ text: String) async {
@@ -1057,6 +1221,56 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             && candidate.role != "AXPopUpButton"
     }
 
+    private func canInsertWithAccessibilityValue(_ element: AXUIElement) -> Bool {
+        guard isTextTarget(element) else { return false }
+
+        var isSettable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(
+            element,
+            kAXValueAttribute as CFString,
+            &isSettable
+        ) == .success
+            && isSettable.boolValue
+            && canReadValue(from: element)
+    }
+
+    private func insertWithAccessibilityValue(_ insertedText: String, on element: AXUIElement) -> Bool {
+        let currentValue = stringAttribute(kAXValueAttribute, of: element) ?? ""
+        let selectedRange = selectedTextRange(of: element)
+            ?? CFRange(location: currentValue.utf16.count, length: 0)
+
+        guard selectedRange.location >= 0,
+              selectedRange.length >= 0,
+              selectedRange.location <= currentValue.utf16.count,
+              selectedRange.location + selectedRange.length <= currentValue.utf16.count,
+              let replacementRange = Range(
+                NSRange(location: selectedRange.location, length: selectedRange.length),
+                in: currentValue
+              )
+        else {
+            return false
+        }
+
+        var newValue = currentValue
+        newValue.replaceSubrange(replacementRange, with: insertedText)
+        guard setTextValue(newValue, on: element) else {
+            return false
+        }
+
+        var caretRange = CFRange(
+            location: selectedRange.location + insertedText.utf16.count,
+            length: 0
+        )
+        if let axRange = AXValueCreate(.cfRange, &caretRange) {
+            AXUIElementSetAttributeValue(
+                element,
+                kAXSelectedTextRangeAttribute as CFString,
+                axRange
+            )
+        }
+        return true
+    }
+
     private func setTextValue(_ value: String, on element: AXUIElement) -> Bool {
         guard AXUIElementSetAttributeValue(
             element,
@@ -1076,6 +1290,38 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             kAXValueAttribute as CFString,
             &value
         ) == .success
+    }
+
+    private func selectedTextRange(of element: AXUIElement) -> CFRange? {
+        var rangeValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXSelectedTextRangeAttribute as CFString,
+            &rangeValue
+        ) == .success,
+              let rangeValue,
+              CFGetTypeID(rangeValue) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+
+        let axValue = rangeValue as! AXValue
+        var range = CFRange()
+        guard AXValueGetValue(axValue, .cfRange, &range) else {
+            return nil
+        }
+        return range
+    }
+
+    private func verifyInsertedText(_ text: String, in element: AXUIElement) -> Bool? {
+        guard let actual = stringAttribute(kAXValueAttribute, of: element) else {
+            return nil
+        }
+        let normalizedActual = normalizedValuePhrase(actual)
+        let normalizedInserted = normalizedValuePhrase(text)
+        guard !normalizedInserted.isEmpty else { return false }
+        return normalizedActual.hasSuffix(normalizedInserted)
+            || normalizedActual.contains(normalizedInserted)
     }
 
     private func elementValueMatches(_ element: AXUIElement, expected: String) -> Bool {
@@ -2201,10 +2447,13 @@ private struct AccessibleTextCandidate {
     let frame: CGRect?
 }
 
-private struct PasteboardSnapshot {
-    let items: [[NSPasteboard.PasteboardType: Data]]
+struct PasteboardSnapshot {
+    let items: [[NSPasteboard.PasteboardType: Data]]?
 
     static func capture(from pasteboard: NSPasteboard) -> PasteboardSnapshot {
+        guard shouldCaptureContents(from: pasteboard) else {
+            return PasteboardSnapshot(items: nil)
+        }
         let items = pasteboard.pasteboardItems?.map { item in
             Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
                 item.data(forType: type).map { (type, $0) }
@@ -2214,6 +2463,10 @@ private struct PasteboardSnapshot {
     }
 
     func restore(to pasteboard: NSPasteboard) {
+        guard let items else {
+            pasteboard.clearContents()
+            return
+        }
         pasteboard.clearContents()
         let restoredItems = items.map { itemData in
             let item = NSPasteboardItem()
@@ -2223,6 +2476,20 @@ private struct PasteboardSnapshot {
             return item
         }
         pasteboard.writeObjects(restoredItems)
+    }
+
+    private static func shouldCaptureContents(from pasteboard: NSPasteboard) -> Bool {
+        if #available(macOS 15.4, *) {
+            switch pasteboard.accessBehavior {
+            case .alwaysAllow:
+                return true
+            case .alwaysDeny, .ask, .default:
+                return false
+            @unknown default:
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -2242,4 +2509,9 @@ private extension String {
             || contains(expected)
             || expected.contains(self)
     }
+}
+
+private extension NSPasteboard.PasteboardType {
+    static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    static let sourceBundleIdentifier = NSPasteboard.PasteboardType("org.nspasteboard.source")
 }

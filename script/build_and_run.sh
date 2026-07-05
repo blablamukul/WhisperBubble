@@ -61,6 +61,8 @@ build_app() {
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>WhisperBubble uses the microphone while you hold the push-to-talk shortcut.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>WhisperBubble uses on-device speech recognition only when the realtime transcription service is unavailable.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>WhisperBubble inserts dictated text into the focused app.</string>
 </dict>

@@ -1,6 +1,6 @@
 import Foundation
 
-enum DictationMode: String, CaseIterable, Identifiable {
+enum DictationMode: String, CaseIterable, Identifiable, Codable {
     case automatic
     case raw
     case polished
@@ -107,6 +107,10 @@ enum DictationSettingsStore {
     private static let commandWordKey = "WhisperBubble.dictation.commandWord"
     private static let languageKey = "WhisperBubble.dictation.language"
     private static let customLanguageKey = "WhisperBubble.dictation.customLanguage"
+    private static let historyEnabledKey = "WhisperBubble.dictation.historyEnabled"
+    private static let soundCuesEnabledKey = "WhisperBubble.dictation.soundCuesEnabled"
+    private static let handsFreeSilenceDurationKey = "WhisperBubble.dictation.handsFreeSilenceDuration"
+    private static let handsFreeSilenceThresholdKey = "WhisperBubble.dictation.handsFreeSilenceThreshold"
     private static let setupDismissedKey = "WhisperBubble.setup.dismissed"
     private static let tutorialDismissedKey = "WhisperBubble.tutorial.dismissed"
 
@@ -157,6 +161,50 @@ enum DictationSettingsStore {
 
     static func saveCustomLanguageCode(_ code: String) {
         UserDefaults.standard.set(code, forKey: customLanguageKey)
+    }
+
+    static func loadHistoryEnabled() -> Bool {
+        guard UserDefaults.standard.object(forKey: historyEnabledKey) != nil else {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: historyEnabledKey)
+    }
+
+    static func saveHistoryEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: historyEnabledKey)
+    }
+
+    static func loadSoundCuesEnabled() -> Bool {
+        guard UserDefaults.standard.object(forKey: soundCuesEnabledKey) != nil else {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: soundCuesEnabledKey)
+    }
+
+    static func saveSoundCuesEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: soundCuesEnabledKey)
+    }
+
+    static func loadHandsFreeSilenceDuration() -> Double {
+        guard UserDefaults.standard.object(forKey: handsFreeSilenceDurationKey) != nil else {
+            return 2.5
+        }
+        return max(1.0, min(8.0, UserDefaults.standard.double(forKey: handsFreeSilenceDurationKey)))
+    }
+
+    static func saveHandsFreeSilenceDuration(_ duration: Double) {
+        UserDefaults.standard.set(max(1.0, min(8.0, duration)), forKey: handsFreeSilenceDurationKey)
+    }
+
+    static func loadHandsFreeSilenceThreshold() -> Double {
+        guard UserDefaults.standard.object(forKey: handsFreeSilenceThresholdKey) != nil else {
+            return 0.035
+        }
+        return max(0.005, min(0.2, UserDefaults.standard.double(forKey: handsFreeSilenceThresholdKey)))
+    }
+
+    static func saveHandsFreeSilenceThreshold(_ threshold: Double) {
+        UserDefaults.standard.set(max(0.005, min(0.2, threshold)), forKey: handsFreeSilenceThresholdKey)
     }
 
     static func loadSetupDismissed() -> Bool {

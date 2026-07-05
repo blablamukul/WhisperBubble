@@ -331,11 +331,10 @@ async function executeDOMAction(action) {
   const stabilization = beginActionStabilization(actionName, element);
   switch (actionName) {
     case "click":
-      element.click();
+      activateElement(element, 1);
       return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "double_click":
-      element.click();
-      element.click();
+      activateElement(element, 2);
       return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "focus":
       element.focus();
@@ -367,7 +366,7 @@ async function executeDOMAction(action) {
     case "uncheck":
       return completeAction(actionName, stabilization, setChecked(action, element, false));
     case "toggle":
-      element.click();
+      activateElement(element, 1);
       return completeAction(actionName, stabilization, verified(action, true, "OK"));
     case "press_key":
       return completeAction(
@@ -386,6 +385,98 @@ async function executeDOMAction(action) {
     default:
       return verified(action, false, `Unsupported DOM action: ${actionName}`);
   }
+}
+
+function activateElement(element, clickCount = 1) {
+  scrollElementToActionPoint(element);
+  focusElementForActivation(element);
+
+  for (let index = 0; index < clickCount; index += 1) {
+    const detail = index + 1;
+    dispatchPointerMouseSequence(element, detail);
+    if (typeof element.click === "function") {
+      element.click();
+    } else {
+      dispatchMouseLikeEvent(element, "click", actionPointForElement(element), detail);
+    }
+  }
+
+  if (clickCount > 1) {
+    dispatchMouseLikeEvent(element, "dblclick", actionPointForElement(element), clickCount);
+  }
+}
+
+function scrollElementToActionPoint(element) {
+  if (typeof element.scrollIntoView !== "function") {
+    return;
+  }
+
+  try {
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  } catch (_error) {
+    try {
+      element.scrollIntoView();
+    } catch (_ignored) {
+      // Ignore scroll failures; the DOM target was still resolved.
+    }
+  }
+}
+
+function focusElementForActivation(element) {
+  if (typeof element.focus !== "function") {
+    return;
+  }
+
+  try {
+    element.focus({ preventScroll: true });
+  } catch (_error) {
+    element.focus();
+  }
+}
+
+function dispatchPointerMouseSequence(element, detail) {
+  const point = actionPointForElement(element);
+  for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter"]) {
+    dispatchMouseLikeEvent(element, type, point, detail);
+  }
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+    dispatchMouseLikeEvent(element, type, point, detail);
+  }
+}
+
+function dispatchMouseLikeEvent(element, type, point, detail = 1) {
+  const isPointer = type.startsWith("pointer") && typeof PointerEvent === "function";
+  const EventClass = isPointer ? PointerEvent : MouseEvent;
+  if (typeof EventClass !== "function") {
+    return true;
+  }
+
+  return element.dispatchEvent(new EventClass(type, {
+    bubbles: !type.endsWith("enter"),
+    cancelable: true,
+    composed: true,
+    view: window,
+    detail,
+    clientX: point.x,
+    clientY: point.y,
+    screenX: point.x,
+    screenY: point.y,
+    button: 0,
+    buttons: type.endsWith("down") ? 1 : 0,
+    pointerId: 1,
+    pointerType: "mouse",
+    isPrimary: true
+  }));
+}
+
+function actionPointForElement(element) {
+  const rect = element.getBoundingClientRect();
+  const left = Number.isFinite(rect.left) ? rect.left : (rect.x || 0);
+  const top = Number.isFinite(rect.top) ? rect.top : (rect.y || 0);
+  return {
+    x: Math.round(left + rect.width / 2),
+    y: Math.round(top + rect.height / 2)
+  };
 }
 
 async function visualizeDOMAction(action, element, actionName) {
@@ -1159,7 +1250,7 @@ function findTarget(action) {
 }
 
 function setTextLikeValue(action, element, text, replace) {
-  element.focus();
+  focusTextLikeTarget(element);
   if (replace && "value" in element) {
     element.value = "";
   }
@@ -1177,9 +1268,35 @@ function setTextLikeValue(action, element, text, replace) {
     return verified(action, textPreview(element) === text, "OK");
   }
 
-  document.execCommand("insertText", false, text);
+  const commandSucceeded = document.execCommand("insertText", false, text);
   dispatchTextInputEvents(element, text, "insertText");
-  return verified(action, textPreview(element).includes(text), "OK");
+  const textWasReflected = textPreview(element).includes(text);
+  if (textWasReflected || acceptedRichEditorInsertion(element, commandSucceeded)) {
+    return verified(action, true, "OK");
+  }
+  return verified(action, false, "Text insertion was not reflected by the editable target");
+}
+
+function focusTextLikeTarget(element) {
+  if (isEditableElement(element) && !("value" in element)) {
+    activateElement(element, 1);
+    return;
+  }
+
+  if (typeof element.focus === "function") {
+    element.focus();
+  }
+}
+
+function acceptedRichEditorInsertion(element, commandSucceeded) {
+  if (!commandSucceeded || !isEditableElement(element)) {
+    return false;
+  }
+
+  const active = document.activeElement;
+  return active === element ||
+    Boolean(active && typeof element.contains === "function" && element.contains(active)) ||
+    Boolean(active && typeof active.contains === "function" && active.contains(element));
 }
 
 function replaceTextContent(element, text) {
@@ -1247,14 +1364,19 @@ function setChecked(action, element, desired) {
   }
   element.focus();
   if (element.checked !== desired) {
-    element.click();
+    activateElement(element, 1);
   }
   return verified(action, element.checked === desired, "OK");
 }
 
 function pressKey(action, element, key) {
+  if (!element || typeof element.dispatchEvent !== "function") {
+    return verified(action, false, "No active DOM target for key press");
+  }
   const normalized = normalizedKey(key);
-  element.focus();
+  if (typeof element.focus === "function") {
+    element.focus();
+  }
   for (const type of ["keydown", "keyup"]) {
     element.dispatchEvent(new KeyboardEvent(type, {
       key: normalized,
@@ -1598,7 +1720,7 @@ function normalizedKey(key) {
 }
 
 function requiresTarget(actionName) {
-  return !["scroll", "wait", "observe", "screenshot"].includes(actionName);
+  return !["press_key", "scroll", "wait", "observe", "screenshot"].includes(actionName);
 }
 
 function scrollDelta(direction) {

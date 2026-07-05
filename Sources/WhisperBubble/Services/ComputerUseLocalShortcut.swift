@@ -18,10 +18,18 @@ enum ComputerUseLocalShortcut {
             return nil
         }
 
-        let rawTarget = String(normalized[urlRange])
-            .replacingOccurrences(of: " dot ", with: ".")
-            .replacingOccurrences(of: " ", with: "")
+        let spokenTarget = String(normalized[urlRange])
+            .replacingOccurrences(
+                of: #"(?i)\s+dot\s+"#,
+                with: ".",
+                options: .regularExpression
+            )
             .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard spokenTarget.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return nil
+        }
+
+        let rawTarget = spokenTarget.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         guard rawTarget.contains(".") || rawTarget.lowercased().hasPrefix("localhost") else {
             return nil
         }

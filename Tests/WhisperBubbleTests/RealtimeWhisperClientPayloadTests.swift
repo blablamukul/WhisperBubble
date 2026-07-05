@@ -8,12 +8,21 @@ final class RealtimeWhisperClientPayloadTests: XCTestCase {
         XCTAssertEqual(transcription["model"] as? String, "gpt-realtime-whisper")
         XCTAssertEqual(transcription["delay"] as? String, "low")
         XCTAssertEqual(transcription["language"] as? String, "hi")
+        XCTAssertNil(transcription["prompt"])
+    }
+
+    func testSessionUpdateOmitsUnsupportedPromptForEnglish() throws {
+        let transcription = try Self.transcription(from: RealtimeWhisperClient.sessionUpdatePayload(languageCode: "en"))
+
+        XCTAssertEqual(transcription["language"] as? String, "en")
+        XCTAssertNil(transcription["prompt"])
     }
 
     func testSessionUpdateOmitsLanguageHintForAutomaticLanguage() throws {
         let transcription = try Self.transcription(from: RealtimeWhisperClient.sessionUpdatePayload(languageCode: nil))
 
         XCTAssertNil(transcription["language"])
+        XCTAssertNil(transcription["prompt"])
     }
 
     func testConfiguredLanguageCodesMapToRealtimeHints() {

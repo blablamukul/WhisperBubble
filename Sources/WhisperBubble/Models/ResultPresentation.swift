@@ -1,13 +1,13 @@
 import Foundation
 
-enum ComputerUseResultKind: String, Codable, Equatable, CaseIterable {
+enum ResultKind: String, Codable, Equatable, CaseIterable {
     case none
     case confirmation
     case answer
     case artifact
 }
 
-struct ComputerUseResultItem: Equatable, Codable {
+struct ResultItem: Equatable, Codable {
     let label: String
     let value: String
 
@@ -23,25 +23,26 @@ struct ComputerUseResultItem: Equatable, Codable {
         ]
     }
 
-    static func fromJSON(_ object: [String: Any]) -> ComputerUseResultItem? {
+    static func fromJSON(_ object: [String: Any]) -> ResultItem? {
         let label = ((object["label"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let value = ((object["value"] as? String)
             ?? (object["text"] as? String)
             ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let item = ComputerUseResultItem(label: label, value: value)
+        let item = ResultItem(label: label, value: value)
         return item.isEmpty ? nil : item
     }
 }
 
-struct ComputerUseResultPresentation: Equatable {
-    let kind: ComputerUseResultKind
+struct ResultPresentation: Equatable {
+    let kind: ResultKind
     let title: String
+    let subtitle: String?
     let summary: String
-    let items: [ComputerUseResultItem]
+    let items: [ResultItem]
     let sourceAppName: String?
-    let displaySpec: ComputerUseDisplaySpec?
+    let displaySpec: ResultDisplaySpec?
 
     var isPersistent: Bool {
         displaySpec != nil || kind == .answer || kind == .artifact
@@ -52,12 +53,13 @@ struct ComputerUseResultPresentation: Equatable {
     }
 
     var displaySubtitle: String? {
-        displaySpec?.subtitle.nilIfBlank
+        subtitle?.nilIfBlank
+            ?? displaySpec?.subtitle.nilIfBlank
             ?? displaySpec?.source.nilIfBlank
             ?? displaySpec?.timestamp.nilIfBlank
     }
 
-    var visibleItems: [ComputerUseResultItem] {
+    var visibleItems: [ResultItem] {
         Array(items.filter { !$0.isEmpty }.prefix(4))
     }
 
@@ -88,17 +90,17 @@ struct ComputerUseResultPresentation: Equatable {
     }
 
     static func fromAgentDecision(
-        preferredKind: ComputerUseResultKind,
+        preferredKind: ResultKind,
         title: String,
         summary: String,
-        items: [ComputerUseResultItem],
-        displaySpec: ComputerUseDisplaySpec?,
+        items: [ResultItem],
+        displaySpec: ResultDisplaySpec?,
         goal: String,
         appName: String?
-    ) -> ComputerUseResultPresentation {
+    ) -> ResultPresentation {
         let cleanedSummary = summary.nilIfBlank ?? "Action complete"
         let filteredItems = items.filter { !$0.isEmpty }
-        let resolvedKind: ComputerUseResultKind
+        let resolvedKind: ResultKind
         if preferredKind == .none {
             resolvedKind = displaySpec == nil
                 ? inferredKind(goal: goal, summary: cleanedSummary, items: filteredItems)
@@ -107,9 +109,10 @@ struct ComputerUseResultPresentation: Equatable {
             resolvedKind = preferredKind
         }
 
-        return ComputerUseResultPresentation(
+        return ResultPresentation(
             kind: resolvedKind,
             title: title.nilIfBlank ?? displaySpec?.title.nilIfBlank ?? derivedTitle(from: goal),
+            subtitle: nil,
             summary: cleanedSummary,
             items: filteredItems,
             sourceAppName: appName?.nilIfBlank,
@@ -120,8 +123,8 @@ struct ComputerUseResultPresentation: Equatable {
     private static func inferredKind(
         goal: String,
         summary: String,
-        items: [ComputerUseResultItem]
-    ) -> ComputerUseResultKind {
+        items: [ResultItem]
+    ) -> ResultKind {
         if !items.isEmpty {
             return .artifact
         }
@@ -206,7 +209,7 @@ struct ComputerUseResultPresentation: Equatable {
         cleaned = stripLeadingPromptPhrase(cleaned)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            return "Computer Use Result"
+            return "Result"
         }
         if cleaned.count <= 54 {
             return cleaned

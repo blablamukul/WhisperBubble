@@ -8,6 +8,8 @@ final class AudioCaptureService: @unchecked Sendable {
     private var outputFormat: AVAudioFormat?
     private var onChunk: ((Data) -> Void)?
     private var onLevel: ((Double) -> Void)?
+    private var onError: ((Error) -> Void)?
+    private var configurationObserver: NSObjectProtocol?
 
     static func requestMicrophonePermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -24,12 +26,28 @@ final class AudioCaptureService: @unchecked Sendable {
         }
     }
 
-    func start(onChunk: @escaping (Data) -> Void, onLevel: @escaping (Double) -> Void) throws {
+    func start(
+        onChunk: @escaping (Data) -> Void,
+        onLevel: @escaping (Double) -> Void,
+        onError: ((Error) -> Void)? = nil
+    ) throws {
         self.onChunk = onChunk
         self.onLevel = onLevel
+        self.onError = onError
 
+        try installTapAndStartEngine()
+        observeConfigurationChanges()
+    }
+
+    private func installTapAndStartEngine() throws {
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.channelCount > 0,
+              inputFormat.sampleRate > 0
+        else {
+            throw AudioCaptureServiceError.noMicrophoneAvailable
+        }
+
         let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 24000,
@@ -38,7 +56,10 @@ final class AudioCaptureService: @unchecked Sendable {
         )!
 
         outputFormat = targetFormat
-        converter = AVAudioConverter(from: inputFormat, to: targetFormat)
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            throw AudioCaptureServiceError.unsupportedInputFormat
+        }
+        self.converter = converter
 
         input.removeTap(onBus: 0)
         let service = self
@@ -53,6 +74,10 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     func stop() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         if engine.isRunning {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -92,6 +117,31 @@ final class AudioCaptureService: @unchecked Sendable {
         }
     }
 
+    private func observeConfigurationChanges() {
+        guard configurationObserver == nil else { return }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.restartAfterConfigurationChange()
+        }
+    }
+
+    private func restartAfterConfigurationChange() {
+        queue.async { [weak self] in
+            guard let self, self.engine.isRunning else { return }
+            do {
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.engine.stop()
+                self.converter?.reset()
+                try self.installTapAndStartEngine()
+            } catch {
+                self.onError?(error)
+            }
+        }
+    }
+
     private func level(from buffer: AVAudioPCMBuffer) -> Double {
         guard let channel = buffer.floatChannelData?.pointee else { return 0 }
         let count = Int(buffer.frameLength)
@@ -105,6 +155,20 @@ final class AudioCaptureService: @unchecked Sendable {
 
         let rms = sqrt(sum / Float(count))
         return min(1, max(0, Double(rms) * 14))
+    }
+}
+
+enum AudioCaptureServiceError: LocalizedError, Equatable {
+    case noMicrophoneAvailable
+    case unsupportedInputFormat
+
+    var errorDescription: String? {
+        switch self {
+        case .noMicrophoneAvailable:
+            "No microphone available."
+        case .unsupportedInputFormat:
+            "The selected microphone format is not supported."
+        }
     }
 }
 

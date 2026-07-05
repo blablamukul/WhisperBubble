@@ -130,3 +130,18 @@ test("mergedDOMSnapshotForTab chooses richer frame page content when top frame i
   assert.equal(merged.nodes[0].iframe_path, "https://reader.example.test/article");
   assert.deepEqual(merged.visible_text, ["Shell", "Share"]);
 });
+
+test("navigationURLForAction accepts URL-like targets and rejects instruction sentences", async () => {
+  const { api } = await loadBackground();
+
+  assert.equal(
+    api.navigationURLForAction({ text: "docs.google.com/document/u/0/create" }),
+    "https://docs.google.com/document/u/0/create"
+  );
+  assert.equal(
+    api.navigationURLForAction({
+      text: "google docs and write an essay on ChatGPT versus Claude. Use bold text and use tables if possible"
+    }),
+    null
+  );
+});

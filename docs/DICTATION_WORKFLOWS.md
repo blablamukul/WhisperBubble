@@ -291,7 +291,8 @@ requested.
 
 ## Realtime Language Hints
 
-Manual language selections are sent to the realtime transcription session at:
+Automatic language mode omits the language hint. Manual language selections are
+sent to the realtime transcription session at:
 
 ```json
 {
@@ -307,7 +308,11 @@ Manual language selections are sent to the realtime transcription session at:
 }
 ```
 
-Automatic language mode omits the language hint.
+For English, WhisperBubble sends only `language: "en"` and intentionally does
+not send a realtime transcription `prompt`, because the current
+`gpt-realtime-whisper` proxy path rejects that parameter. If English speech is
+still returned in Devanagari script, `TranscriptScriptRepair` repairs the final
+transcript before command routing, insertion, Ask, or computer-use execution.
 
 ## Runtime Logs And Traces
 

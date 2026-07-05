@@ -47,6 +47,23 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(executor.executedActions, [[action]])
     }
 
+    func testRoutinePriorIsPassedToProviderWhileLoopStillObserves() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Replayed", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(
+            input: Self.input(routinePrior: "Successful trace:\nTurn 1: open standup")
+        ) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(observer.captureCount, 1)
+        XCTAssertEqual(provider.requests.first?.routinePrior, "Successful trace:\nTurn 1: open standup")
+    }
+
     func testMaxTurnGuardStopsLoop() async {
         let observer = FakeComputerUseObserver(observations: [Self.observation()])
         let provider = FakeComputerUseProvider(decisions: [
@@ -125,6 +142,32 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(result.summary, "Booked")
         XCTAssertEqual(executor.executedActions, [[riskyAction]])
         XCTAssertEqual(observer.captureCount, 2)
+    }
+
+    func testResolvedSubmitButtonIsHighRisk() {
+        let action = ComputerUseAgentAction(action: "click", elementID: 42, label: "")
+        let observation = Self.observationWithControl(id: 42, label: "Submit")
+
+        let risk = ComputerUseRiskPolicy.risk(
+            for: [action],
+            decisionText: "Continue",
+            observation: observation
+        )
+
+        XCTAssertEqual(risk, .high)
+    }
+
+    func testResolvedFilterCancelChipIsNotHighRisk() {
+        let action = ComputerUseAgentAction(action: "click", elementID: 43, label: "")
+        let observation = Self.observationWithControl(id: 43, label: "Cancel filter")
+
+        let risk = ComputerUseRiskPolicy.risk(
+            for: [action],
+            decisionText: "cancel the filter",
+            observation: observation
+        )
+
+        XCTAssertEqual(risk, .medium)
     }
 
     func testFullAccessStillPausesForFinalMailSend() async throws {
@@ -868,7 +911,10 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertNotEqual(first, third)
     }
 
-    private static func input(_ text: String = "select credit card type dropdown computer bubble") -> ComputerUseAgentInput {
+    private static func input(
+        _ text: String = "select credit card type dropdown computer bubble",
+        routinePrior: String? = nil
+    ) -> ComputerUseAgentInput {
         ComputerUseAgentInput(
             rawTranscript: text,
             commandWord: "bubble",
@@ -876,7 +922,8 @@ final class ComputerUseAgentLoopTests: XCTestCase {
                 name: "Safari",
                 bundleIdentifier: "com.apple.Safari",
                 processIdentifier: nil
-            )
+            ),
+            routinePrior: routinePrior
         )
     }
 
@@ -1069,6 +1116,49 @@ final class ComputerUseAgentLoopTests: XCTestCase {
             visibleText: ["Menu"],
             webSemantics: webSemantics,
             screenshot: screenshot,
+            diff: .empty
+        )
+    }
+
+    private static func observationWithControl(id: Int, label: String) -> ComputerUseObservation {
+        let control = ComputerUseControlDescriptor(
+            id: id,
+            label: label,
+            role: "AXButton",
+            valuePreview: nil,
+            frameDescription: "x:1 y:2 w:100 h:30",
+            nearbyText: [label],
+            isSettable: false,
+            actions: ["AXPress"]
+        )
+        let node = ComputerUseAccessibilityNode(
+            id: id,
+            parentID: nil,
+            depth: 0,
+            role: control.role,
+            label: label,
+            title: label,
+            placeholder: "",
+            valuePreview: nil,
+            frameDescription: control.frameDescription,
+            isFocused: false,
+            isSelected: false,
+            isHidden: false,
+            isSettable: false,
+            actions: control.actions
+        )
+        return ComputerUseObservation(
+            turnIndex: 0,
+            capturedAt: Date(timeIntervalSince1970: 0),
+            appName: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            windowTitle: "Filters",
+            focusedElementID: nil,
+            controls: [control],
+            nodes: [node],
+            visibleText: [label],
+            webSemantics: nil,
+            screenshot: nil,
             diff: .empty
         )
     }

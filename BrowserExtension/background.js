@@ -505,10 +505,10 @@ function ownershipTokenFor(tab) {
 function navigationURLForAction(action) {
   const raw = String(action.url || action.text || action.value || "").trim();
   if (!raw) return null;
-  const compact = raw.replace(/\s+/g, "");
-  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(compact)
-    ? compact
-    : `https://${compact}`;
+  if (/\s/.test(raw)) return null;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+    ? raw
+    : `https://${raw}`;
 
   try {
     const url = new URL(candidate);
@@ -578,6 +578,7 @@ if (globalThis.__WHISPERBUBBLE_BACKGROUND_TEST__) {
   globalThis.__whisperBubbleBackgroundTestAPI = {
     bestReadablePageContent,
     mergedDOMSnapshotForTab,
+    navigationURLForAction,
     readablePageContentScore
   };
 }

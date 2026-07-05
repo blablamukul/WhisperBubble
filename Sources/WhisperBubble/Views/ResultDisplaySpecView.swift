@@ -1,14 +1,14 @@
 import SwiftUI
 
-struct ComputerUseDisplaySpecView: View {
-    let spec: ComputerUseDisplaySpec
+struct ResultDisplaySpecView: View {
+    let spec: ResultDisplaySpec
 
     var body: some View {
         VStack(alignment: .leading, spacing: spec.isDashboard ? 14 : 10) {
             contextStrip
 
             ForEach(Array(spec.blocks.enumerated()), id: \.offset) { index, block in
-                ComputerUseDisplayBlockView(
+                ResultDisplayBlockView(
                     block: block,
                     inheritedTone: spec.tone,
                     isDashboard: spec.isDashboard
@@ -38,7 +38,6 @@ struct ComputerUseDisplaySpecView: View {
                         .lineLimit(1)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(.primary.opacity(0.06), in: Capsule(style: .continuous))
                 }
                 Spacer(minLength: 0)
             }
@@ -46,12 +45,12 @@ struct ComputerUseDisplaySpecView: View {
     }
 }
 
-private struct ComputerUseDisplayBlockView: View {
-    let block: ComputerUseDisplayBlock
-    let inheritedTone: ComputerUseDisplayTone
+private struct ResultDisplayBlockView: View {
+    let block: ResultDisplayBlock
+    let inheritedTone: ResultDisplayTone
     let isDashboard: Bool
 
-    private var tone: ComputerUseDisplayTone {
+    private var tone: ResultDisplayTone {
         block.tone == .neutral ? inheritedTone : block.tone
     }
 
@@ -120,7 +119,7 @@ private struct ComputerUseDisplayBlockView: View {
 
                 Text(block.value)
                     .font(.system(size: prominent || isDashboard ? 42 : 32, weight: .semibold, design: .rounded))
-                    .foregroundStyle(tone.accent)
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.68)
@@ -239,7 +238,7 @@ private struct ComputerUseDisplayBlockView: View {
 
                 Text(scoreText)
                     .font(.system(size: isDashboard ? 34 : 26, weight: .semibold, design: .rounded))
-                    .foregroundStyle(tone.accent)
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                     .lineLimit(1)
 
@@ -271,7 +270,7 @@ private struct ComputerUseDisplayBlockView: View {
             ForEach(Array(block.items.prefix(isDashboard ? 7 : 5).enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Circle()
-                        .fill(tone.accent.opacity(0.78))
+                        .fill(.secondary)
                         .frame(width: 4.5, height: 4.5)
                         .offset(y: -1)
 
@@ -306,11 +305,11 @@ private struct ComputerUseDisplayBlockView: View {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(spacing: 4) {
                         Circle()
-                            .fill(tone.accent.opacity(index == 0 ? 0.95 : 0.52))
+                            .fill(index == 0 ? Color.primary : Color.secondary)
                             .frame(width: 8, height: 8)
                         if index < min(block.items.count, isDashboard ? 7 : 5) - 1 {
                             Rectangle()
-                                .fill(tone.accent.opacity(0.18))
+                                .fill(.tertiary)
                                 .frame(width: 2, height: 30)
                         }
                     }
@@ -339,9 +338,8 @@ private struct ComputerUseDisplayBlockView: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: tone == .red ? "exclamationmark.triangle.fill" : "sparkles")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tone.accent)
+                .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
-                .background(tone.accent.opacity(0.12), in: Circle())
 
             VStack(alignment: .leading, spacing: 4) {
                 if !block.title.isEmpty {
@@ -363,7 +361,7 @@ private struct ComputerUseDisplayBlockView: View {
     private var quoteBlock: some View {
         HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(tone.accent.opacity(0.7))
+                .fill(.secondary)
                 .frame(width: 3)
 
             Text(block.text)
@@ -446,7 +444,7 @@ private struct ComputerUseDisplayBlockView: View {
             .minimumScaleFactor(0.78)
     }
 
-    private func metricPill(_ item: ComputerUseDisplayItem) -> some View {
+    private func metricPill(_ item: ResultDisplayItem) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(item.label.nilIfBlank ?? item.title.nilIfBlank ?? "Metric")
                 .font(.system(size: 10, weight: .medium))
@@ -463,17 +461,15 @@ private struct ComputerUseDisplayBlockView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(tone.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func rankedRow(_ item: ComputerUseDisplayItem, fallbackRank: Int) -> some View {
+    private func rankedRow(_ item: ResultDisplayItem, fallbackRank: Int) -> some View {
         HStack(alignment: .top, spacing: 11) {
             Text(item.rank.nilIfBlank ?? "\(fallbackRank)")
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(tone.accent)
+                .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .frame(width: 27, height: 27)
-                .background(tone.accent.opacity(0.13), in: Circle())
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(item.title.nilIfBlank ?? item.label.nilIfBlank ?? item.value)
@@ -500,7 +496,7 @@ private struct ComputerUseDisplayBlockView: View {
             if let value = item.value.nilIfBlank, value != item.title {
                 Text(value)
                     .font(.system(size: isDashboard ? 15 : 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(tone.accent)
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                     .multilineTextAlignment(.trailing)
                     .lineLimit(2)
@@ -511,7 +507,7 @@ private struct ComputerUseDisplayBlockView: View {
         .widgetSurface(isDashboard: true, tone: tone, isTinted: false)
     }
 
-    private func comparisonRow(_ item: ComputerUseDisplayItem) -> some View {
+    private func comparisonRow(_ item: ResultDisplayItem) -> some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title.nilIfBlank ?? item.label.nilIfBlank ?? item.value)
@@ -536,7 +532,7 @@ private struct ComputerUseDisplayBlockView: View {
             if let value = item.value.nilIfBlank, value != item.title {
                 Text(value)
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(tone.accent)
+                    .foregroundStyle(.primary)
                     .monospacedDigit()
                     .multilineTextAlignment(.trailing)
                     .lineLimit(3)
@@ -588,7 +584,7 @@ private struct ComputerUseDisplayBlockView: View {
         .widgetSurface(isDashboard: true, tone: tone, isTinted: false)
     }
 
-    private func badgeRow(_ item: ComputerUseDisplayItem) -> some View {
+    private func badgeRow(_ item: ResultDisplayItem) -> some View {
         HStack(spacing: 5) {
             if let caption = item.caption.nilIfBlank {
                 smallBadge(caption, subdued: true)
@@ -602,66 +598,31 @@ private struct ComputerUseDisplayBlockView: View {
     private func smallBadge(_ value: String, subdued: Bool) -> some View {
         Text(value)
             .font(.system(size: 9.6, weight: .medium))
-            .foregroundStyle(subdued ? Color.secondary.opacity(0.75) : tone.accent)
+            .foregroundStyle(subdued ? .tertiary : .secondary)
             .lineLimit(1)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(
-                (subdued ? Color.primary.opacity(0.05) : tone.accent.opacity(0.1)),
-                in: Capsule(style: .continuous)
-            )
     }
 
     private func tonePill(_ value: String) -> some View {
         Text(value.isEmpty ? "Done" : value)
             .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(tone.accent)
+            .foregroundStyle(.secondary)
             .lineLimit(1)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(tone.accent.opacity(0.13), in: Capsule(style: .continuous))
     }
 }
 
 private extension View {
     func widgetSurface(
         isDashboard: Bool,
-        tone: ComputerUseDisplayTone,
+        tone: ResultDisplayTone,
         isTinted: Bool
     ) -> some View {
         self
             .padding(.horizontal, isDashboard ? 12 : 0)
             .padding(.vertical, isDashboard ? 11 : 0)
-            .background {
-                if isDashboard {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(isTinted ? tone.accent.opacity(0.11) : Color.primary.opacity(0.055))
-                        .shadow(color: .black.opacity(0.06), radius: 10, x: 0, y: 4)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(.primary.opacity(0.055), lineWidth: 1)
-                        }
-                }
-            }
-    }
-}
-
-private extension ComputerUseDisplayTone {
-    var accent: Color {
-        switch self {
-        case .neutral:
-            return .primary.opacity(0.82)
-        case .blue, .cool:
-            return Color(red: 0.45, green: 0.68, blue: 1.0)
-        case .green, .sport:
-            return Color(red: 0.45, green: 0.86, blue: 0.58)
-        case .amber, .warm:
-            return Color(red: 1.0, green: 0.72, blue: 0.34)
-        case .red:
-            return Color(red: 1.0, green: 0.43, blue: 0.43)
-        case .purple:
-            return Color(red: 0.78, green: 0.62, blue: 1.0)
-        }
     }
 }
 

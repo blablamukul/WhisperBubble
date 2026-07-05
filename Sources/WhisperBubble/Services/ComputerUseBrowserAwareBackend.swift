@@ -115,20 +115,11 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
 
         for group in grouped(actions, webTargetIDs: webTargetIDs) {
             if group.usesBrowser {
-                let browserBatch = await browserBackend.executeBrowserSemanticActions(
+                results.append(contentsOf: await executeBrowserActionGroup(
                     group.actions,
-                    observation: webObservation
-                )
-                if let failedIndex = browserBatch.results.firstIndex(where: { !$0.succeeded }) {
-                    results.append(contentsOf: browserBatch.results.prefix(failedIndex))
-                    let remainingActions = Array(group.actions.dropFirst(failedIndex))
-                    results.append(contentsOf: blockedFallbackResults(
-                        originalActions: remainingActions,
-                        browserFailure: browserBatch.results[failedIndex]
-                    ))
-                } else {
-                    results.append(contentsOf: browserBatch.results)
-                }
+                    observation: observation,
+                    webObservation: webObservation
+                ))
             } else {
                 if isChrome(observation.bundleIdentifier), observation.webSemantics != nil {
                     results.append(contentsOf: group.actions.map {
@@ -202,13 +193,105 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         return groups.map { (usesBrowser: $0.0, actions: $0.1) }
     }
 
+    private func executeBrowserActionGroup(
+        _ actions: [ComputerUseAgentAction],
+        observation: ComputerUseObservation,
+        webObservation: ComputerUseWebSemanticObservation
+    ) async -> [ComputerUseActionExecutionResult] {
+        var pendingActions = actions
+        var results: [ComputerUseActionExecutionResult] = []
+
+        while !pendingActions.isEmpty {
+            let browserBatch = await browserBackend.executeBrowserSemanticActions(
+                pendingActions,
+                observation: webObservation
+            )
+
+            guard let failedIndex = browserBatch.results.firstIndex(where: { !$0.succeeded }) else {
+                results.append(contentsOf: browserBatch.results)
+                let completedCount = browserBatch.results.count
+                if completedCount >= pendingActions.count {
+                    return results
+                }
+                if completedCount == 0 {
+                    results.append(contentsOf: blockedFallbackResults(
+                        originalActions: pendingActions,
+                        browserFailure: ComputerUseActionExecutionResult(
+                            action: pendingActions[0],
+                            succeeded: false,
+                            message: "Chrome DOM returned no action result"
+                        )
+                    ))
+                    return results
+                }
+                pendingActions = Array(pendingActions.dropFirst(completedCount))
+                continue
+            }
+
+            results.append(contentsOf: browserBatch.results.prefix(failedIndex))
+            let failedAction = pendingActions[failedIndex]
+            let browserFailure = browserBatch.results[failedIndex]
+            if Self.shouldUseNativeTextInsertionFallback(
+                for: failedAction,
+                browserFailure: browserFailure
+            ) {
+                let fallbackBatch = await accessibilityBackend.executeComputerUseActions(
+                    [Self.nativeTextInsertionFallbackAction(for: failedAction)],
+                    observation: observation
+                )
+                results.append(contentsOf: fallbackBatch.results)
+                if !fallbackBatch.results.isEmpty,
+                   fallbackBatch.results.allSatisfy(\.succeeded) {
+                    pendingActions = Array(pendingActions.dropFirst(failedIndex + 1))
+                    continue
+                }
+            }
+
+            results.append(contentsOf: blockedFallbackResults(
+                originalActions: Array(pendingActions.dropFirst(failedIndex)),
+                browserFailure: browserFailure
+            ))
+            return results
+        }
+
+        return results
+    }
+
     private static func canRunWithoutDOMTarget(_ action: ComputerUseAgentAction) -> Bool {
         switch action.normalizedAction {
-        case "navigate", "wait", "observe", "screenshot":
+        case "navigate", "press_key", "scroll", "wait", "observe", "screenshot":
             return true
         default:
             return false
         }
+    }
+
+    private static func shouldUseNativeTextInsertionFallback(
+        for action: ComputerUseAgentAction,
+        browserFailure: ComputerUseActionExecutionResult
+    ) -> Bool {
+        guard ["type", "set_value"].contains(action.normalizedAction),
+              !action.primaryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+
+        let message = browserFailure.message.lowercased()
+        return message.contains("text insertion")
+            || message.contains("inserttext")
+            || message.contains("editable target")
+    }
+
+    private static func nativeTextInsertionFallbackAction(
+        for action: ComputerUseAgentAction
+    ) -> ComputerUseAgentAction {
+        ComputerUseAgentAction(
+            action: "type",
+            elementID: 0,
+            label: action.label,
+            text: action.primaryText,
+            seconds: action.seconds
+        )
     }
 
     private func blockedFallbackResults(

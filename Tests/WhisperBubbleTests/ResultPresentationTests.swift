@@ -1,9 +1,9 @@
 import XCTest
 @testable import WhisperBubble
 
-final class ComputerUseResultPresentationTests: XCTestCase {
+final class ResultPresentationTests: XCTestCase {
     func testScoreLookupBecomesPersistentAnswer() {
-        let result = ComputerUseResultPresentation.fromAgentDecision(
+        let result = ResultPresentation.fromAgentDecision(
             preferredKind: .none,
             title: "",
             summary: "Portugal lead DR Congo 2-0.",
@@ -19,7 +19,7 @@ final class ComputerUseResultPresentationTests: XCTestCase {
     }
 
     func testSimpleDoneStaysTransientConfirmation() {
-        let result = ComputerUseResultPresentation.fromAgentDecision(
+        let result = ResultPresentation.fromAgentDecision(
             preferredKind: .none,
             title: "",
             summary: "Selected India.",
@@ -34,13 +34,13 @@ final class ComputerUseResultPresentationTests: XCTestCase {
     }
 
     func testExplicitArtifactPreservesItemsForCopyText() {
-        let result = ComputerUseResultPresentation.fromAgentDecision(
+        let result = ResultPresentation.fromAgentDecision(
             preferredKind: .artifact,
             title: "Match Summary",
             summary: "Latest match status.",
             items: [
-                ComputerUseResultItem(label: "Score", value: "2-0"),
-                ComputerUseResultItem(label: "Clock", value: "72'")
+                ResultItem(label: "Score", value: "2-0"),
+                ResultItem(label: "Clock", value: "72'")
             ],
             displaySpec: nil,
             goal: "find match summary computer bubble",
@@ -53,7 +53,7 @@ final class ComputerUseResultPresentationTests: XCTestCase {
     }
 
     func testDisplaySpecMakesResultPersistentAndDrivesCopyText() throws {
-        let displaySpec = try XCTUnwrap(ComputerUseDisplaySpec.fromJSON([
+        let displaySpec = try XCTUnwrap(ResultDisplaySpec.fromJSON([
             "version": 1,
             "surface": "result_card",
             "title": "Weather in New Delhi",
@@ -100,7 +100,7 @@ final class ComputerUseResultPresentationTests: XCTestCase {
             ]
         ]))
 
-        let result = ComputerUseResultPresentation.fromAgentDecision(
+        let result = ResultPresentation.fromAgentDecision(
             preferredKind: .none,
             title: "",
             summary: "New Delhi weather is 39°C and mostly sunny.",
@@ -117,8 +117,23 @@ final class ComputerUseResultPresentationTests: XCTestCase {
         XCTAssertGreaterThan(result.layoutUnits, 6)
     }
 
+    func testExplicitSubtitleOverridesSourceSubtitle() {
+        let result = ResultPresentation(
+            kind: .answer,
+            title: "Answer",
+            subtitle: "2nd question",
+            summary: "Herman Melville wrote it.",
+            items: [],
+            sourceAppName: "Safari",
+            displaySpec: nil
+        )
+
+        XCTAssertEqual(result.displaySubtitle, "2nd question")
+        XCTAssertEqual(result.copyText, "Answer\nHerman Melville wrote it.")
+    }
+
     func testV2RankedListDashboardDecodesAndCopiesReadableRows() throws {
-        let displaySpec = try XCTUnwrap(ComputerUseDisplaySpec.fromJSON([
+        let displaySpec = try XCTUnwrap(ResultDisplaySpec.fromJSON([
             "version": 2,
             "surface": "result_dashboard",
             "title": "Cheapest Pune to Delhi Flights",
@@ -182,7 +197,7 @@ final class ComputerUseResultPresentationTests: XCTestCase {
     }
 
     func testDuplicateTableHeaderRowIsDropped() throws {
-        let displaySpec = try XCTUnwrap(ComputerUseDisplaySpec.fromJSON([
+        let displaySpec = try XCTUnwrap(ResultDisplaySpec.fromJSON([
             "version": 2,
             "surface": "result_dashboard",
             "title": "Flight Options",

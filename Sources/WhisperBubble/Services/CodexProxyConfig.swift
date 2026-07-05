@@ -31,11 +31,19 @@ struct CodexProxyConfig {
     }
 
     static func load() -> CodexProxyConfig {
+        load(
+            configURL: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/config.toml"),
+            apiVersionURL: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/realtime/azure-transcription-api-version.txt")
+        )
+    }
+
+    static func load(
+        configURL: URL,
+        apiVersionURL: URL
+    ) -> CodexProxyConfig {
         let fallback = URL(string: "http://127.0.0.1:37373/openai/v1")!
-        let configURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/config.toml")
-        let apiVersionURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/realtime/azure-transcription-api-version.txt")
 
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else {
             return CodexProxyConfig(baseURL: fallback, apiKey: nil, transcriptionApiVersion: "2025-04-01-preview")
@@ -73,5 +81,50 @@ struct CodexProxyConfig {
             return nil
         }
         return String(text[valueRange])
+    }
+}
+
+final class CodexProxyConfigProvider {
+    private let configURL: URL
+    private let apiVersionURL: URL
+    private var cachedConfig: CodexProxyConfig
+    private var cachedConfigModificationDate: Date?
+    private var cachedAPIVersionModificationDate: Date?
+
+    init(
+        configURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/config.toml"),
+        apiVersionURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/realtime/azure-transcription-api-version.txt")
+    ) {
+        self.configURL = configURL
+        self.apiVersionURL = apiVersionURL
+        self.cachedConfig = CodexProxyConfig.load(configURL: configURL, apiVersionURL: apiVersionURL)
+        self.cachedConfigModificationDate = Self.modificationDate(for: configURL)
+        self.cachedAPIVersionModificationDate = Self.modificationDate(for: apiVersionURL)
+    }
+
+    func current() -> CodexProxyConfig {
+        cachedConfig
+    }
+
+    @discardableResult
+    func refreshIfNeeded() -> CodexProxyConfig {
+        let configDate = Self.modificationDate(for: configURL)
+        let apiVersionDate = Self.modificationDate(for: apiVersionURL)
+        guard configDate != cachedConfigModificationDate
+            || apiVersionDate != cachedAPIVersionModificationDate
+        else {
+            return cachedConfig
+        }
+
+        cachedConfig = CodexProxyConfig.load(configURL: configURL, apiVersionURL: apiVersionURL)
+        cachedConfigModificationDate = configDate
+        cachedAPIVersionModificationDate = apiVersionDate
+        return cachedConfig
+    }
+
+    private static func modificationDate(for url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
     }
 }

@@ -7,6 +7,8 @@ struct HotKeyShortcut: Equatable {
     let modifiers: UInt32
     let keyName: String
 
+    static let functionModifier = UInt32(CGEventFlags.maskSecondaryFn.rawValue)
+
     static let `default` = HotKeyShortcut(
         keyCode: UInt32(kVK_Space),
         modifiers: UInt32(controlKey | optionKey),
@@ -14,6 +16,10 @@ struct HotKeyShortcut: Equatable {
     )
 
     var displayName: String {
+        if isModifierOnly {
+            return keyName
+        }
+
         var parts: [String] = []
         if modifiers & UInt32(cmdKey) != 0 {
             parts.append("Command")
@@ -31,6 +37,10 @@ struct HotKeyShortcut: Equatable {
         return parts.joined(separator: " ")
     }
 
+    var isModifierOnly: Bool {
+        Self.modifierOnlyDescriptor(forKeyCode: keyCode)?.modifier == modifiers
+    }
+
     var reviewModifierName: String {
         modifiers & UInt32(optionKey) == 0 ? "Option" : "Shift"
     }
@@ -45,9 +55,12 @@ struct HotKeyShortcut: Equatable {
     static func from(event: NSEvent) -> HotKeyShortcut? {
         guard event.keyCode != UInt16(kVK_Escape) else { return nil }
 
+        if event.type == .flagsChanged {
+            return modifierOnlyShortcut(from: event)
+        }
+
         let modifiers = carbonModifiers(from: event.modifierFlags)
         guard modifiers != 0 else { return nil }
-
         return HotKeyShortcut(
             keyCode: UInt32(event.keyCode),
             modifiers: modifiers,
@@ -55,7 +68,11 @@ struct HotKeyShortcut: Equatable {
         )
     }
 
-    private static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+    static func isModifierOnly(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        modifierOnlyDescriptor(forKeyCode: keyCode)?.modifier == modifiers
+    }
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
         var modifiers: UInt32 = 0
         if flags.contains(.command) {
             modifiers |= UInt32(cmdKey)
@@ -69,11 +86,37 @@ struct HotKeyShortcut: Equatable {
         if flags.contains(.shift) {
             modifiers |= UInt32(shiftKey)
         }
+        if flags.contains(.function) {
+            modifiers |= functionModifier
+        }
+        return modifiers
+    }
+
+    static func carbonModifiers(from flags: CGEventFlags) -> UInt32 {
+        var modifiers: UInt32 = 0
+        if flags.contains(.maskCommand) {
+            modifiers |= UInt32(cmdKey)
+        }
+        if flags.contains(.maskControl) {
+            modifiers |= UInt32(controlKey)
+        }
+        if flags.contains(.maskAlternate) {
+            modifiers |= UInt32(optionKey)
+        }
+        if flags.contains(.maskShift) {
+            modifiers |= UInt32(shiftKey)
+        }
+        if flags.contains(.maskSecondaryFn) {
+            modifiers |= functionModifier
+        }
         return modifiers
     }
 
     private static func keyName(for event: NSEvent) -> String {
         let code = Int(event.keyCode)
+        if let descriptor = modifierOnlyDescriptor(forKeyCode: UInt32(event.keyCode)) {
+            return descriptor.name
+        }
         if let functionName = functionKeyNames[code] {
             return functionName
         }
@@ -112,6 +155,48 @@ struct HotKeyShortcut: Equatable {
                 return characters.uppercased()
             }
             return "Key \(event.keyCode)"
+        }
+    }
+
+    private static func modifierOnlyShortcut(from event: NSEvent) -> HotKeyShortcut? {
+        guard let descriptor = modifierOnlyDescriptor(forKeyCode: UInt32(event.keyCode)) else {
+            return nil
+        }
+
+        let modifiers = carbonModifiers(from: event.modifierFlags)
+        guard modifiers & descriptor.modifier != 0 else {
+            return nil
+        }
+
+        return HotKeyShortcut(
+            keyCode: UInt32(event.keyCode),
+            modifiers: descriptor.modifier,
+            keyName: descriptor.name
+        )
+    }
+
+    private static func modifierOnlyDescriptor(forKeyCode keyCode: UInt32) -> (modifier: UInt32, name: String)? {
+        switch Int(keyCode) {
+        case kVK_Command:
+            return (UInt32(cmdKey), "Command")
+        case kVK_RightCommand:
+            return (UInt32(cmdKey), "Right Command")
+        case kVK_Shift:
+            return (UInt32(shiftKey), "Shift")
+        case kVK_RightShift:
+            return (UInt32(shiftKey), "Right Shift")
+        case kVK_Option:
+            return (UInt32(optionKey), "Option")
+        case kVK_RightOption:
+            return (UInt32(optionKey), "Right Option")
+        case kVK_Control:
+            return (UInt32(controlKey), "Control")
+        case kVK_RightControl:
+            return (UInt32(controlKey), "Right Control")
+        case kVK_Function:
+            return (functionModifier, "Fn")
+        default:
+            return nil
         }
     }
 
@@ -165,5 +250,41 @@ enum HotKeyShortcutStore {
         defaults.set(Int(shortcut.keyCode), forKey: keyCodeKey)
         defaults.set(Int(shortcut.modifiers), forKey: modifiersKey)
         defaults.set(shortcut.keyName, forKey: keyNameKey)
+    }
+}
+
+enum AskHotKeyShortcutStore {
+    private static let keyCodeKey = "WhisperBubble.askShortcut.keyCode"
+    private static let modifiersKey = "WhisperBubble.askShortcut.modifiers"
+    private static let keyNameKey = "WhisperBubble.askShortcut.keyName"
+
+    static func load() -> HotKeyShortcut? {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: keyCodeKey) != nil,
+              defaults.object(forKey: modifiersKey) != nil
+        else {
+            return nil
+        }
+
+        let keyCode = UInt32(defaults.integer(forKey: keyCodeKey))
+        let modifiers = UInt32(defaults.integer(forKey: modifiersKey))
+        let keyName = defaults.string(forKey: keyNameKey) ?? "Key \(keyCode)"
+
+        guard modifiers != 0 else { return nil }
+        return HotKeyShortcut(keyCode: keyCode, modifiers: modifiers, keyName: keyName)
+    }
+
+    static func save(_ shortcut: HotKeyShortcut) {
+        let defaults = UserDefaults.standard
+        defaults.set(Int(shortcut.keyCode), forKey: keyCodeKey)
+        defaults.set(Int(shortcut.modifiers), forKey: modifiersKey)
+        defaults.set(shortcut.keyName, forKey: keyNameKey)
+    }
+
+    static func remove() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: keyCodeKey)
+        defaults.removeObject(forKey: modifiersKey)
+        defaults.removeObject(forKey: keyNameKey)
     }
 }

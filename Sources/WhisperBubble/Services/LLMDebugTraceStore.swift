@@ -23,7 +23,8 @@ enum LLMDebugTraceStore {
         model: String,
         requestPayload: [String: Any],
         responseStatus: Int,
-        responseData: Data
+        responseData: Data,
+        attemptCount: Int = 1
     ) -> URL? {
         write(
             stage: "response_received",
@@ -33,6 +34,7 @@ enum LLMDebugTraceStore {
             requestPayload: requestPayload,
             responseStatus: responseStatus,
             responseData: responseData,
+            attemptCount: attemptCount,
             traceURL: traceURL
         )
     }
@@ -43,7 +45,8 @@ enum LLMDebugTraceStore {
         provider: String,
         model: String,
         requestPayload: [String: Any],
-        error: Error
+        error: Error,
+        attemptCount: Int = 1
     ) -> URL? {
         let nsError = error as NSError
         return write(
@@ -58,6 +61,7 @@ enum LLMDebugTraceStore {
                 "description": String(describing: error),
                 "localized_description": error.localizedDescription
             ],
+            attemptCount: attemptCount,
             traceURL: traceURL
         )
     }
@@ -71,6 +75,7 @@ enum LLMDebugTraceStore {
         responseStatus: Int? = nil,
         responseData: Data? = nil,
         errorPayload: [String: Any]? = nil,
+        attemptCount: Int = 1,
         traceURL: URL? = nil
     ) -> URL? {
         guard let directory = traceDirectory() else { return nil }
@@ -88,6 +93,7 @@ enum LLMDebugTraceStore {
                 "operation": operation,
                 "provider": provider,
                 "model": model,
+                "attempt_count": attemptCount,
                 "request": requestPayload
             ]
 

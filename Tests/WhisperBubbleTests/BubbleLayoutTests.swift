@@ -29,6 +29,18 @@ final class BubbleLayoutTests: XCTestCase {
         XCTAssertEqual(metrics.previewLineLimit, 4)
     }
 
+    func testLiveCommandFeedbackAddsStablePillSpace() {
+        let metrics = BubbleLayout.metrics(
+            transcript: "hello enter bubble",
+            mode: .listening,
+            showsCommandFeedback: true
+        )
+
+        XCTAssertEqual(metrics.size.width, 292)
+        XCTAssertGreaterThan(metrics.size.height, 58)
+        XCTAssertEqual(metrics.cornerRadius, 24)
+    }
+
     func testExpandedBubbleKeepsWidthStable() {
         let compact = BubbleLayout.metrics(transcript: "short", mode: .listening)
         let expanded = BubbleLayout.metrics(
@@ -57,7 +69,7 @@ final class BubbleLayoutTests: XCTestCase {
     func testComputerUseResultBubbleUsesPersistentResultSize() {
         let metrics = BubbleLayout.metrics(
             transcript: "Portugal lead DR Congo two nil in the second half.",
-            mode: .computerUseResult,
+            mode: .resultCard,
             resultLayoutUnits: 4
         )
 
@@ -69,7 +81,7 @@ final class BubbleLayoutTests: XCTestCase {
     func testV2StandardResultBubbleUsesDashboardSize() {
         let metrics = BubbleLayout.metrics(
             transcript: "Here are the cheapest readable options.",
-            mode: .computerUseResult,
+            mode: .resultCard,
             resultLayoutUnits: 32,
             resultDisplaySize: .standard
         )
@@ -83,7 +95,7 @@ final class BubbleLayoutTests: XCTestCase {
     func testV2LargeResultBubbleCapsAtLargeDashboardHeight() {
         let metrics = BubbleLayout.metrics(
             transcript: "A detailed result dashboard with several ranked rows and notes.",
-            mode: .computerUseResult,
+            mode: .resultCard,
             resultLayoutUnits: 90,
             resultDisplaySize: .large
         )

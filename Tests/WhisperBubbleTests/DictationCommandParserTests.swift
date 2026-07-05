@@ -229,6 +229,42 @@ final class DictationCommandParserTests: XCTestCase {
         XCTAssertTrue(result.usedCommand)
     }
 
+    func testAskCommandRoutesToQuestionWithoutSuffixText() {
+        let result = DictationCommandParser.parse(
+            "what is Moby Dick ask bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .askQuestion)
+        XCTAssertEqual(result.text, "what is Moby Dick")
+        XCTAssertTrue(result.usedCommand)
+    }
+
+    func testAskCommandRoutesThroughPhoneticBubbleTranscript() {
+        let result = DictationCommandParser.parse(
+            "What is the difference between throughput and latency Asked Babul",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .askQuestion)
+        XCTAssertEqual(result.text, "What is the difference between throughput and latency")
+        XCTAssertTrue(result.usedCommand)
+    }
+
+    func testQuestionCommandRoutesToQuestionWithoutSuffixText() {
+        let result = DictationCommandParser.parse(
+            "why did the build fail question bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .askQuestion)
+        XCTAssertEqual(result.text, "why did the build fail")
+        XCTAssertTrue(result.usedCommand)
+    }
+
     func testActionVerbWithCommandWordRoutesToAppControlPlanner() {
         let result = DictationCommandParser.parse(
             "click submit bubble",
@@ -239,5 +275,71 @@ final class DictationCommandParserTests: XCTestCase {
         XCTAssertEqual(result.action, .controlApp)
         XCTAssertEqual(result.text, "click submit")
         XCTAssertTrue(result.usedCommand)
+    }
+
+    func testDevanagariComputerCommandRoutesToAppControlPlanner() {
+        let result = DictationCommandParser.parse(
+            "स्क्रॉल डाउन कंप्यूटर बबल",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "स्क्रॉल डाउन")
+        XCTAssertTrue(result.usedCommand)
+    }
+
+    func testTrailingComputerWithoutCommandWordRoutesWhenInstructionIsClearlyAppControl() {
+        let result = DictationCommandParser.parse(
+            "स्क्रॉल डाउन कंप्यूटर",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "स्क्रॉल डाउन")
+        XCTAssertTrue(result.usedCommand)
+    }
+
+    func testDoItCommandRoutesToAppControlPlanner() {
+        let result = DictationCommandParser.parse(
+            "do it bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(result.action, .controlApp)
+        XCTAssertEqual(result.text, "")
+        XCTAssertTrue(result.usedCommand)
+    }
+
+    func testIncrementalFeedbackDetectsSubmitSuffix() {
+        let feedback = DictationCommandParser.incrementalFeedback(
+            for: "hello there enter bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(feedback, DictationCommandFeedback(title: "Return after insert", systemImage: "return"))
+    }
+
+    func testIncrementalFeedbackDetectsAskSuffix() {
+        let feedback = DictationCommandParser.incrementalFeedback(
+            for: "what is Moby Dick ask bubble",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertEqual(feedback, DictationCommandFeedback(title: "Ask", systemImage: "sparkles"))
+    }
+
+    func testIncrementalFeedbackIgnoresPlainDictation() {
+        let feedback = DictationCommandParser.incrementalFeedback(
+            for: "click fraud is a serious issue",
+            commandsEnabled: true,
+            commandWord: "bubble"
+        )
+
+        XCTAssertNil(feedback)
     }
 }

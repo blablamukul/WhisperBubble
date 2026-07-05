@@ -2,6 +2,29 @@ import XCTest
 @testable import WhisperBubble
 
 final class ComputerUseBrowserSemanticsTests: XCTestCase {
+    func testHostPolicyStoreCanRemoveManagedHosts() {
+        let allowedHost = "settings-allow.test"
+        let blockedHost = "settings-block.test"
+        defer {
+            ComputerUseBrowserHostPolicyStore.removeAllowed(allowedHost)
+            ComputerUseBrowserHostPolicyStore.removeBlocked(blockedHost)
+        }
+
+        ComputerUseBrowserHostPolicyStore.allow(allowedHost)
+        ComputerUseBrowserHostPolicyStore.block(blockedHost)
+
+        var policy = ComputerUseBrowserHostPolicyStore.load()
+        XCTAssertTrue(policy.allowedHosts.contains(allowedHost))
+        XCTAssertTrue(policy.blockedHosts.contains(blockedHost))
+
+        ComputerUseBrowserHostPolicyStore.removeAllowed(allowedHost)
+        ComputerUseBrowserHostPolicyStore.removeBlocked(blockedHost)
+
+        policy = ComputerUseBrowserHostPolicyStore.load()
+        XCTAssertFalse(policy.allowedHosts.contains(allowedHost))
+        XCTAssertFalse(policy.blockedHosts.contains(blockedHost))
+    }
+
     func testDOMSnapshotNormalizerExtractsAccessibleNamesAndAffordances() throws {
         let registry = ComputerUseElementIDRegistry()
         let snapshot = BrowserDOMSnapshot(
@@ -42,6 +65,32 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertTrue(node.actions.contains(.type))
         XCTAssertTrue(node.actions.contains(.setValue))
         XCTAssertTrue(observation.visibleText.contains("New Message"))
+    }
+
+    func testDOMSnapshotNormalizerExposesOptionClickAffordance() throws {
+        let snapshot = BrowserDOMSnapshot(
+            page: Self.page(url: "https://docs.google.com/document/u/0/"),
+            nodes: [
+                BrowserDOMNodeSnapshot(
+                    stableKey: "div:blank-document",
+                    role: "option",
+                    tag: "div",
+                    text: "Blank document",
+                    rect: ComputerUseWebRect(x: 157, y: 124, width: 144, height: 227)
+                )
+            ],
+            visibleText: ["Blank document"]
+        )
+
+        let observation = BrowserDOMSnapshotNormalizer.normalize(
+            snapshot,
+            idRegistry: ComputerUseElementIDRegistry(),
+            fullAccess: true
+        )
+        let node = try XCTUnwrap(observation.nodes.first)
+
+        XCTAssertTrue(node.actions.contains(.click))
+        XCTAssertTrue(node.actions.contains(.focus))
     }
 
     func testDOMSnapshotNormalizerCarriesReadablePageContent() throws {
@@ -404,6 +453,91 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserAwareBackendFallsBackToNativeTextInsertionForEditableDOMFailure() async {
+        let documentNode = ComputerUseWebSemanticNode(
+            id: 221,
+            stableKey: "div:Document content",
+            role: "textbox",
+            tag: "div",
+            type: "",
+            accessibleName: "Document content",
+            label: "",
+            placeholder: "",
+            title: "",
+            alt: "",
+            textPreview: "",
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: true,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body div.docs-editor",
+            iframePath: "about:blank",
+            shadowPath: "",
+            nearbyText: [],
+            formContext: [],
+            actions: [.focus, .type, .setValue, .pressKey]
+        )
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://docs.google.com/document/d/test/edit"),
+            activeElementID: 221,
+            nodes: [documentNode],
+            visibleText: ["Document content"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let domTypeAction = ComputerUseAgentAction(
+            action: "type",
+            elementID: 221,
+            label: "Type bold title",
+            text: "ChatGPT versus Claude"
+        )
+        let nativeFallbackAction = ComputerUseAgentAction(
+            action: "type",
+            elementID: 0,
+            label: "Type bold title",
+            text: "ChatGPT versus Claude"
+        )
+        let browser = FakeBrowserBackend(
+            executionResults: [
+                ComputerUseActionExecutionResult(
+                    action: domTypeAction,
+                    succeeded: false,
+                    message: "Text insertion was not reflected by the editable target"
+                )
+            ]
+        )
+        let accessibility = FakeAccessibilityBackend(
+            observation: observation,
+            executionResults: [
+                ComputerUseActionExecutionResult(
+                    action: nativeFallbackAction,
+                    succeeded: true,
+                    message: "OK"
+                )
+            ]
+        )
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([domTypeAction], observation: observation)
+
+        XCTAssertEqual(browser.executedActions, [[domTypeAction]])
+        XCTAssertEqual(accessibility.executedActions, [[nativeFallbackAction]])
+        XCTAssertEqual(batch.results.count, 1)
+        XCTAssertTrue(batch.results[0].succeeded)
+        XCTAssertEqual(batch.results[0].action, nativeFallbackAction)
+    }
+
+    @MainActor
     func testBrowserAwareBackendDoesNotFallbackWhenDOMActionSucceeds() async {
         let webSemantics = ComputerUseWebSemanticObservation(
             status: .connected,
@@ -429,6 +563,42 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
 
         XCTAssertEqual(batch.results, [ComputerUseActionExecutionResult(action: action, succeeded: true, message: "OK")])
         XCTAssertTrue(accessibility.executedActions.isEmpty)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendRoutesGlobalScrollThroughChromeDOM() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 77, accessibleName: "Download")],
+            visibleText: ["Download"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let action = ComputerUseAgentAction(
+            action: "scroll",
+            elementID: 0,
+            label: "Scroll down",
+            direction: "down",
+            dx: 0,
+            dy: 614
+        )
+        let browser = FakeBrowserBackend(
+            executionResults: [
+                ComputerUseActionExecutionResult(action: action, succeeded: true, message: "Scrolled")
+            ]
+        )
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([action], observation: observation)
+
+        XCTAssertEqual(browser.executedActions, [[action]])
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
+        XCTAssertEqual(batch.results, [ComputerUseActionExecutionResult(action: action, succeeded: true, message: "Scrolled")])
     }
 
     @MainActor
@@ -659,6 +829,59 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertEqual(rewritten, [
             ComputerUseAgentAction(action: "navigate", label: "Chrome tab", text: "https://mail.google.com")
         ])
+    }
+
+    func testBrowserNavigationRewriterDoesNotTreatInstructionSentenceAsURL() {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "chrome://newtab"),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 90, accessibleName: "Search")],
+            visibleText: []
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let actions = [
+            ComputerUseAgentAction(action: "set_value", elementID: 1, label: "Address and search bar", text: "google docs and write an essay on ChatGPT versus Claude. Use bold text and use tables if possible"),
+            ComputerUseAgentAction(action: "press_key", elementID: 1, label: "Address and search bar", key: "return")
+        ]
+
+        let rewritten = ComputerUseBrowserNavigationRewriter.rewrite(actions, observation: observation)
+
+        XCTAssertEqual(rewritten, actions)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendRoutesUntargetedPressKeyThroughChromeAdapter() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://docs.google.com/document/u/0/"),
+            activeElementID: 163,
+            nodes: [Self.webNode(id: 90, accessibleName: "Search")],
+            visibleText: ["Google Docs"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let action = ComputerUseAgentAction(
+            action: "press_key",
+            label: "Close popup",
+            key: "escape"
+        )
+        let browser = FakeBrowserBackend(
+            webObservation: webSemantics,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: action, succeeded: true, message: "OK")
+            ]
+        )
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([action], observation: observation)
+
+        XCTAssertEqual(browser.executedActions, [[action]])
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
+        XCTAssertEqual(batch.results.first?.succeeded, true)
     }
 
     @MainActor

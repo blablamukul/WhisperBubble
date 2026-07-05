@@ -97,9 +97,92 @@ final class IntentRouterTests: XCTestCase {
         XCTAssertTrue(result.decision.requiresConfirmation)
     }
 
+    func testExplicitAskSuffixRoutesToQuestion() async {
+        let result = await route(
+            transcript: "what is Moby Dick ask bubble"
+        )
+
+        XCTAssertEqual(result.decision.kind, .question)
+        XCTAssertEqual(result.command.action, .askQuestion)
+        XCTAssertEqual(result.command.text, "what is Moby Dick")
+    }
+
+    func testPlainInterrogativeInFocusedTextFieldStillInserts() async {
+        let result = await route(
+            transcript: "What time is the meeting"
+        )
+
+        XCTAssertEqual(result.decision.kind, .insert)
+        XCTAssertEqual(result.command.action, .insert)
+        XCTAssertEqual(result.command.text, "What time is the meeting")
+    }
+
+    func testPlainInterrogativeOutsideTextFieldRoutesToQuestion() async {
+        let result = await route(
+            transcript: "What does this error mean",
+            focusedRole: "AXWindow"
+        )
+
+        XCTAssertEqual(result.decision.kind, .question)
+        XCTAssertEqual(result.command.action, .askQuestion)
+        XCTAssertEqual(result.command.text, "What does this error mean")
+    }
+
+    func testPlainInterrogativeOutsideTextFieldRoutesToQuestionEvenWithVisibleFields() async {
+        let result = await route(
+            transcript: "What does this email phone error mean",
+            focusedRole: "AXWindow",
+            visibleFields: [
+                field(id: 1, label: "Email"),
+                field(id: 2, label: "Phone")
+            ]
+        )
+
+        XCTAssertEqual(result.decision.kind, .question)
+        XCTAssertEqual(result.command.action, .askQuestion)
+        XCTAssertEqual(result.command.text, "What does this email phone error mean")
+    }
+
+    func testLeadingComputerVerbNeedsVisibleObjectMatchBeforeLLM() {
+        XCTAssertFalse(IntentRouter.shouldRouteImplicitComputerUseToLLM(
+            transcript: "click fraud is a serious issue",
+            visibleControls: [control(id: 1, label: "Submit")]
+        ))
+
+        XCTAssertFalse(IntentRouter.shouldRouteImplicitComputerUseToLLM(
+            transcript: "please type the words press enter in the note",
+            visibleControls: [control(id: 2, label: "Send")]
+        ))
+
+        XCTAssertTrue(IntentRouter.shouldRouteImplicitComputerUseToLLM(
+            transcript: "click submit",
+            visibleControls: [control(id: 3, label: "Submit")]
+        ))
+
+    }
+
+    func testDevanagariExplicitComputerSuffixRoutesToComputerUse() async {
+        let result = await route(
+            transcript: "स्क्रॉल डाउन कंप्यूटर बबल",
+            visibleControls: [control(id: 4, label: "Download")]
+        )
+
+        XCTAssertEqual(result.decision.kind, .computerUse)
+        XCTAssertEqual(result.command.action, .controlApp)
+        XCTAssertEqual(result.command.text, "स्क्रॉल डाउन")
+    }
+
+    func testNotesAndXcodeNoLongerForceLiteralWhenVisibleObjectMatches() {
+        XCTAssertTrue(IntentRouter.shouldRouteImplicitComputerUseToLLM(
+            transcript: "open settings",
+            visibleControls: [control(id: 4, label: "Settings")]
+        ))
+    }
+
     private func route(
         transcript: String,
         selectedText: String? = nil,
+        focusedRole: String? = "AXTextArea",
         visibleFields: [FormFieldCandidateDescriptor] = [],
         visibleControls: [ComputerUseControlDescriptor] = []
     ) async -> IntentRoutingResult {
@@ -109,7 +192,7 @@ final class IntentRouterTests: XCTestCase {
                 commandWord: "bubble",
                 selectedText: selectedText,
                 lastInsertText: nil,
-                focusedRole: "AXTextArea",
+                focusedRole: focusedRole,
                 visibleFields: visibleFields,
                 visibleControls: visibleControls,
                 appName: "Notes",

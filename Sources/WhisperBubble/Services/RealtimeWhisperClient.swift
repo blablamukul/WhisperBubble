@@ -1,5 +1,28 @@
 import Foundation
 
+protocol RealtimeWebSocketTasking: AnyObject, Sendable {
+    func resume()
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func send(
+        _ message: URLSessionWebSocketTask.Message,
+        completionHandler: @escaping @Sendable (Error?) -> Void
+    )
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: RealtimeWebSocketTasking {}
+
+protocol RealtimeWebSocketEventHandling: AnyObject, Sendable {
+    func realtimeWebSocketDidOpen()
+    func realtimeWebSocketDidClose(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+typealias RealtimeWebSocketTaskFactory = @Sendable (
+    URLRequest,
+    RealtimeWebSocketEventHandling
+) -> any RealtimeWebSocketTasking
+
 final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked Sendable {
     var onDelta: ((String) -> Void)?
     var onCompleted: ((String) -> Void)?
@@ -7,16 +30,23 @@ final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked 
 
     private let config: CodexProxyConfig
     private let languageCode: String?
+    private let webSocketTaskFactory: RealtimeWebSocketTaskFactory?
     private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-    private var task: URLSessionWebSocketTask?
+    private var task: (any RealtimeWebSocketTasking)?
     private let sendQueue = DispatchQueue(label: "WhisperBubble.realtime.send")
     private var isConnected = false
-    private var openContinuation: CheckedContinuation<Void, Error>?
-    private var readyContinuation: CheckedContinuation<Void, Error>?
+    private var isReady = false
+    private var openContinuation: RealtimeContinuationBox?
+    private var readyContinuation: RealtimeContinuationBox?
 
-    init(config: CodexProxyConfig, languageCode: String?) {
+    init(
+        config: CodexProxyConfig,
+        languageCode: String?,
+        webSocketTaskFactory: RealtimeWebSocketTaskFactory? = nil
+    ) {
         self.config = config
         self.languageCode = languageCode
+        self.webSocketTaskFactory = webSocketTaskFactory
     }
 
     func connect() async throws {
@@ -28,19 +58,19 @@ final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked 
         }
         request.setValue("whisper-bubble-macos", forHTTPHeaderField: "OpenAI-Safety-Identifier")
 
-        let task = session.webSocketTask(with: request)
+        let task = webSocketTaskFactory?(request, self) ?? session.webSocketTask(with: request)
         self.task = task
         isConnected = true
+        isReady = false
         receiveLoop()
         try await withCheckedThrowingContinuation { continuation in
-            openContinuation = continuation
+            openContinuation = RealtimeContinuationBox(continuation)
             task.resume()
         }
 
-        sendSessionUpdate()
-
         try await withCheckedThrowingContinuation { continuation in
-            readyContinuation = continuation
+            readyContinuation = RealtimeContinuationBox(continuation)
+            sendSessionUpdate()
         }
     }
 
@@ -58,8 +88,18 @@ final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked 
         send(["type": "input_audio_buffer.commit"])
     }
 
+    func ping() {
+        guard isConnected, let task else { return }
+        task.sendPing { [weak self] error in
+            if let error {
+                self?.onError?("Realtime ping failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func disconnect() {
         isConnected = false
+        isReady = false
         openContinuation?.resume(throwing: RealtimeWhisperError.server("Realtime connection closed."))
         openContinuation = nil
         readyContinuation?.resume(throwing: RealtimeWhisperError.server("Realtime session closed."))
@@ -156,6 +196,7 @@ final class RealtimeWhisperClient: NSObject, RealtimeAudioStreaming, @unchecked 
 
         switch type {
         case "session.updated":
+            isReady = true
             readyContinuation?.resume()
             readyContinuation = nil
         case "conversation.item.input_audio_transcription.delta":
@@ -184,8 +225,7 @@ extension RealtimeWhisperClient: URLSessionWebSocketDelegate {
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol protocol: String?
     ) {
-        openContinuation?.resume()
-        openContinuation = nil
+        realtimeWebSocketDidOpen()
     }
 
     func urlSession(
@@ -194,11 +234,27 @@ extension RealtimeWhisperClient: URLSessionWebSocketDelegate {
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
+        realtimeWebSocketDidClose(closeCode: closeCode, reason: reason)
+    }
+}
+
+extension RealtimeWhisperClient: RealtimeWebSocketEventHandling {
+    func realtimeWebSocketDidOpen() {
+        openContinuation?.resume()
+        openContinuation = nil
+    }
+
+    func realtimeWebSocketDidClose(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let wasReady = isReady
         isConnected = false
+        isReady = false
         openContinuation?.resume(throwing: RealtimeWhisperError.server("Realtime websocket closed during handshake."))
         openContinuation = nil
         readyContinuation?.resume(throwing: RealtimeWhisperError.server("Realtime websocket closed before session was ready."))
         readyContinuation = nil
+        if wasReady {
+            onError?("Realtime websocket closed.")
+        }
     }
 }
 
@@ -210,5 +266,32 @@ private enum RealtimeWhisperError: LocalizedError {
         case .server(let message):
             message
         }
+    }
+}
+
+final class RealtimeContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    init(_ continuation: CheckedContinuation<Void, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume() {
+        lock.lock()
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+
+        continuation?.resume()
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+
+        continuation?.resume(throwing: error)
     }
 }

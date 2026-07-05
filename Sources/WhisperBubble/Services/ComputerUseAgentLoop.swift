@@ -43,17 +43,20 @@ struct ComputerUseAgentInput: Equatable {
     let commandWord: String
     let appContext: AppContext?
     let goalState: ComputerUseGoalState
+    let routinePrior: String?
 
     init(
         rawTranscript: String,
         commandWord: String,
         appContext: AppContext?,
-        goalState: ComputerUseGoalState? = nil
+        goalState: ComputerUseGoalState? = nil,
+        routinePrior: String? = nil
     ) {
         self.rawTranscript = rawTranscript
         self.commandWord = commandWord
         self.appContext = appContext
         self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: rawTranscript)
+        self.routinePrior = routinePrior?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
     }
 }
 
@@ -99,13 +102,39 @@ struct ComputerUseLoopResult {
     let summary: String
     let question: String?
     let failureReason: String?
-    let resultPresentation: ComputerUseResultPresentation?
+    let resultPresentation: ResultPresentation?
     let approval: PendingComputerUseAgentApproval?
     let browserHostApproval: PendingComputerUseBrowserHostApproval?
+    let routineTrace: [String]
+    let turnCount: Int
+
+    init(
+        outcome: ComputerUseLoopOutcome,
+        summary: String,
+        question: String?,
+        failureReason: String?,
+        resultPresentation: ResultPresentation?,
+        approval: PendingComputerUseAgentApproval?,
+        browserHostApproval: PendingComputerUseBrowserHostApproval?,
+        routineTrace: [String] = [],
+        turnCount: Int = 0
+    ) {
+        self.outcome = outcome
+        self.summary = summary
+        self.question = question
+        self.failureReason = failureReason
+        self.resultPresentation = resultPresentation
+        self.approval = approval
+        self.browserHostApproval = browserHostApproval
+        self.routineTrace = routineTrace
+        self.turnCount = turnCount
+    }
 
     static func done(
         _ summary: String,
-        resultPresentation: ComputerUseResultPresentation? = nil
+        resultPresentation: ResultPresentation? = nil,
+        routineTrace: [String] = [],
+        turnCount: Int = 0
     ) -> ComputerUseLoopResult {
         ComputerUseLoopResult(
             outcome: .done,
@@ -114,7 +143,9 @@ struct ComputerUseLoopResult {
             failureReason: nil,
             resultPresentation: resultPresentation,
             approval: nil,
-            browserHostApproval: nil
+            browserHostApproval: nil,
+            routineTrace: routineTrace,
+            turnCount: turnCount
         )
     }
 
@@ -512,10 +543,10 @@ struct ComputerUseAgentDecision: Equatable {
     let summary: String
     let question: String
     let reason: String
-    var resultKind: ComputerUseResultKind = .none
+    var resultKind: ResultKind = .none
     var resultTitle: String = ""
-    var resultItems: [ComputerUseResultItem] = []
-    var displaySpec: ComputerUseDisplaySpec?
+    var resultItems: [ResultItem] = []
+    var displaySpec: ResultDisplaySpec?
 
     static func decodeJSON(_ text: String) throws -> ComputerUseAgentDecision {
         let data = Data(text.utf8)
@@ -565,7 +596,7 @@ struct ComputerUseAgentDecision: Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines),
             reason: ((object["reason"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines),
-            resultKind: ComputerUseResultKind(
+            resultKind: ResultKind(
                 rawValue: ((object["result_kind"] as? String) ?? "none")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
@@ -573,9 +604,9 @@ struct ComputerUseAgentDecision: Equatable {
             resultTitle: ((object["result_title"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines),
             resultItems: ((object["result_items"] as? [[String: Any]]) ?? [])
-                .compactMap(ComputerUseResultItem.fromJSON),
+                .compactMap(ResultItem.fromJSON),
             displaySpec: (object["display_spec"] as? [String: Any])
-                .flatMap(ComputerUseDisplaySpec.fromJSON)
+                .flatMap(ResultDisplaySpec.fromJSON)
         )
     }
 }
@@ -833,6 +864,7 @@ struct ComputerUseAgentProviderRequest: Equatable {
     let goal: String
     let goalState: ComputerUseGoalState
     let commandWord: String
+    let routinePrior: String?
     let turnIndex: Int
     let maxTurns: Int
     let appContext: AppContext?
@@ -843,6 +875,7 @@ struct ComputerUseAgentProviderRequest: Equatable {
         goal: String,
         goalState: ComputerUseGoalState? = nil,
         commandWord: String,
+        routinePrior: String? = nil,
         turnIndex: Int,
         maxTurns: Int,
         appContext: AppContext?,
@@ -852,6 +885,7 @@ struct ComputerUseAgentProviderRequest: Equatable {
         self.goal = goal
         self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: goal)
         self.commandWord = commandWord
+        self.routinePrior = routinePrior?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
         self.turnIndex = turnIndex
         self.maxTurns = maxTurns
         self.appContext = appContext
@@ -864,6 +898,7 @@ struct ComputerUseAgentProviderRequest: Equatable {
             "goal": goal,
             "goal_state": goalState.dictionaryValue(observation: observation),
             "command_word": commandWord,
+            "routine_prior": routinePrior ?? "",
             "turn_index": turnIndex,
             "max_turns": maxTurns,
             "initial_app": [
@@ -978,6 +1013,7 @@ fileprivate final class ComputerUseLoopState {
     var previousActionResult: ComputerUseActionExecutionBatch?
     var lastObservation: ComputerUseObservation?
     var staleChromeTargetRecoveries = 0
+    var routineTrace: [String] = []
 
     init(input: ComputerUseAgentInput, configuration: ComputerUseLoopConfiguration) {
         self.input = input
@@ -1139,6 +1175,7 @@ final class ComputerUseAgentLoop {
                 goal: state.input.rawTranscript,
                 goalState: state.input.goalState,
                 commandWord: state.input.commandWord,
+                routinePrior: state.input.routinePrior,
                 turnIndex: state.turnIndex,
                 maxTurns: state.configuration.maxTurns,
                 appContext: state.input.appContext,
@@ -1179,7 +1216,8 @@ final class ComputerUseAgentLoop {
 
             switch decision.kind {
             case .done:
-                let presentation = ComputerUseResultPresentation.fromAgentDecision(
+                state.routineTrace.append("Done: \(decision.summary.nilIfBlank ?? "Action complete")")
+                let presentation = ResultPresentation.fromAgentDecision(
                     preferredKind: decision.resultKind,
                     title: decision.resultTitle,
                     summary: decision.summary,
@@ -1190,7 +1228,9 @@ final class ComputerUseAgentLoop {
                 )
                 return .done(
                     presentation.summary,
-                    resultPresentation: presentation
+                    resultPresentation: presentation,
+                    routineTrace: state.routineTrace,
+                    turnCount: state.turnIndex + 1
                 )
             case .failed:
                 return .failed(decision.reason.nilIfBlank ?? decision.summary.nilIfBlank ?? "The provider could not complete the task.")
@@ -1209,8 +1249,15 @@ final class ComputerUseAgentLoop {
                 guard state.actionCount + actions.count <= state.configuration.maxActionCount else {
                     return .blocked("Stopped after \(state.configuration.maxActionCount) actions.")
                 }
+                state.routineTrace.append(
+                    "Turn \(state.turnIndex + 1): \(actions.map(\.previewLine).joined(separator: "; "))"
+                )
 
-                let risk = ComputerUseRiskPolicy.risk(for: actions, decisionText: decision.reason)
+                let risk = ComputerUseRiskPolicy.risk(
+                    for: actions,
+                    decisionText: decision.reason,
+                    observation: observation
+                )
                 let requiresApprovalWithFullAccess = risk == .high
                     && ComputerUseRiskPolicy.requiresApprovalEvenWithFullAccess(
                         for: actions,
@@ -1526,6 +1573,29 @@ enum ComputerUseActionSequencer {
 }
 
 enum ComputerUseRiskPolicy {
+    static func risk(
+        for actions: [ComputerUseAgentAction],
+        decisionText: String = "",
+        observation: ComputerUseObservation
+    ) -> IntentRisk {
+        var unresolvedActions: [ComputerUseAgentAction] = []
+        var resolvedRisk: IntentRisk = .low
+
+        for action in actions {
+            guard let targetText = resolvedTargetText(for: action, observation: observation) else {
+                unresolvedActions.append(action)
+                continue
+            }
+
+            resolvedRisk = max(resolvedRisk, riskForResolvedTarget(action: action, targetText: targetText))
+        }
+
+        guard !unresolvedActions.isEmpty else {
+            return resolvedRisk
+        }
+        return max(resolvedRisk, risk(for: unresolvedActions, decisionText: decisionText))
+    }
+
     static func risk(for actions: [ComputerUseAgentAction], decisionText: String = "") -> IntentRisk {
         let text = ([decisionText] + actions.map(riskText))
             .joined(separator: " ")
@@ -1547,6 +1617,80 @@ enum ComputerUseRiskPolicy {
         }
 
         return .low
+    }
+
+    private static func riskForResolvedTarget(
+        action: ComputerUseAgentAction,
+        targetText: String
+    ) -> IntentRisk {
+        let words = Set(normalizedWords(in: targetText))
+        let highRiskTargetWords: Set<String> = [
+            "submit", "send", "delete", "remove", "trash", "purchase", "buy",
+            "pay", "payment", "order", "book", "booking", "checkout", "confirm",
+            "approve", "archive", "upload", "share", "authorize", "login",
+            "password", "credential", "credentials", "otp", "mfa", "2fa",
+            "secret", "token"
+        ]
+        if !words.isDisjoint(with: highRiskTargetWords) {
+            return .high
+        }
+
+        switch action.normalizedAction {
+        case "observe", "screenshot", "wait":
+            return .low
+        default:
+            return .medium
+        }
+    }
+
+    private static func resolvedTargetText(
+        for action: ComputerUseAgentAction,
+        observation: ComputerUseObservation
+    ) -> String? {
+        guard action.elementID != 0 else { return nil }
+
+        if let control = observation.controls.first(where: { $0.id == action.elementID }) {
+            return [
+                control.role,
+                control.label,
+                control.valuePreview ?? "",
+                control.nearbyText.joined(separator: " ")
+            ]
+            .joined(separator: " ")
+            .nilIfBlank
+        }
+
+        if let node = observation.nodes.first(where: { $0.id == action.elementID }) {
+            return [
+                node.role,
+                node.label,
+                node.title,
+                node.placeholder,
+                node.valuePreview ?? ""
+            ]
+            .joined(separator: " ")
+            .nilIfBlank
+        }
+
+        if let webNode = observation.webSemantics?.nodes.first(where: { $0.id == action.elementID }) {
+            return [
+                webNode.role,
+                webNode.tag,
+                webNode.type,
+                webNode.accessibleName,
+                webNode.label,
+                webNode.placeholder,
+                webNode.title,
+                webNode.textPreview,
+                webNode.valuePreview,
+                webNode.nearbyText.joined(separator: " "),
+                webNode.formContext.joined(separator: " ")
+            ]
+            .joined(separator: " ")
+            .nilIfBlank
+        }
+
+        return nil
     }
 
                 static func suspiciousInstruction(in observation: ComputerUseObservation) -> String? {

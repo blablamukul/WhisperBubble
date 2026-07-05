@@ -19,7 +19,10 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
     private var cancellables: Set<AnyCancellable> = []
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedFrame: CGRect = .zero
+    private var lastActivationMode: BubbleMode?
+    private var hostingView: NSHostingView<BubbleView>?
     private var glassEffectView: NSView?
+    private var windowSurface: BubbleWindowSurface = .swiftUISurface
     private let computerUseOverlay = ComputerUseActionOverlayController()
 
     init(model: WhisperBubbleModel) {
@@ -36,7 +39,7 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
         lastAppliedSize = size
         lastAppliedFrame = frame
         window.setFrame(frame, display: true)
-        updateGlassCorner()
+        updateGlassCorner(animated: false)
         updateInteractivity(for: model.mode)
         window.orderFrontRegardless()
     }
@@ -73,37 +76,20 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
     private func ensureWindow() -> NSWindow {
         if let window { return window }
 
-        let root = BubbleView(model: model)
-        let hosting = NSHostingView(rootView: root)
         let initialSize = currentBubbleSize()
         let window = BubblePanel(
             contentRect: CGRect(origin: .zero, size: initialSize),
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
-        if #available(macOS 26.0, *) {
-            // Real Liquid Glass for a custom floating panel: NSGlassEffectView is
-            // wired into the window-server backdrop, so it refracts the desktop
-            // behind the bubble instead of falling back to flat frost the way a
-            // SwiftUI .glassEffect does inside a transparent borderless window.
-            let glass = NSGlassEffectView(frame: CGRect(origin: .zero, size: initialSize))
-            glass.autoresizingMask = [.width, .height]
-            hosting.frame = glass.bounds
-            hosting.autoresizingMask = [.width, .height]
-            glass.contentView = hosting
-            glass.cornerRadius = initialSize.height / 2
-            window.contentView = glass
-            self.glassEffectView = glass
-        } else {
-            window.contentView = hosting
-        }
+        installSurface(in: window, size: initialSize)
 
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.ignoresMouseEvents = !isInteractive(mode: model.mode)
+        window.ignoresMouseEvents = !BubbleWindowInteractivity.policy(for: model.mode).acceptsMouseEvents
         window.hidesOnDeactivate = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -111,9 +97,82 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
         return window
     }
 
-    private func updateGlassCorner() {
+    private func ensureHostingView(size: CGSize) -> NSHostingView<BubbleView> {
+        if let hostingView {
+            hostingView.frame = CGRect(origin: .zero, size: size)
+            return hostingView
+        }
+
+        let hosting = NSHostingView(rootView: BubbleView(model: model))
+        hosting.frame = CGRect(origin: .zero, size: size)
+        hosting.autoresizingMask = [.width, .height]
+        hostingView = hosting
+        return hosting
+    }
+
+    private func installSurface(in window: NSWindow, size: CGSize) {
+        let hosting = ensureHostingView(size: size)
+        let nextSurface = desiredWindowSurface()
+        windowSurface = nextSurface
+
+        switch nextSurface {
+        case .windowGlass:
+            if #available(macOS 26.0, *) {
+                let glass = (glassEffectView as? NSGlassEffectView)
+                    ?? NSGlassEffectView(frame: CGRect(origin: .zero, size: size))
+                glass.frame = CGRect(origin: .zero, size: size)
+                glass.autoresizingMask = [.width, .height]
+                hosting.frame = glass.bounds
+                glass.contentView = hosting
+                glass.cornerRadius = currentBubbleMetrics().cornerRadius
+                window.contentView = glass
+                glassEffectView = glass
+            } else {
+                glassEffectView = nil
+                window.contentView = hosting
+            }
+        case .swiftUISurface:
+            if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                glass.contentView = nil
+            }
+            glassEffectView = nil
+            hosting.frame = CGRect(origin: .zero, size: size)
+            window.contentView = hosting
+        }
+    }
+
+    private func desiredWindowSurface() -> BubbleWindowSurface {
+        let supportsWindowGlass: Bool
+        if #available(macOS 26.0, *) {
+            supportsWindowGlass = true
+        } else {
+            supportsWindowGlass = false
+        }
+        return BubbleSurfacePolicy.windowSurface(
+            supportsWindowGlass: supportsWindowGlass,
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        )
+    }
+
+    private func refreshSurfaceForAccessibilityChange() {
+        guard let window else { return }
+        let nextSurface = desiredWindowSurface()
+        guard nextSurface != windowSurface else { return }
+
+        let size = lastAppliedSize == .zero ? currentBubbleSize() : lastAppliedSize
+        installSurface(in: window, size: size)
+        updateGlassCorner(animated: false)
+        window.displayIfNeeded()
+    }
+
+    private func updateGlassCorner(animated: Bool) {
         if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
-            glass.cornerRadius = currentBubbleMetrics().cornerRadius
+            let cornerRadius = currentBubbleMetrics().cornerRadius
+            if animated {
+                glass.animator().cornerRadius = cornerRadius
+            } else {
+                glass.cornerRadius = cornerRadius
+            }
         }
     }
 
@@ -131,11 +190,21 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
             }
             .store(in: &cancellables)
 
-        model.$computerUseResult
+        model.$resultPresentation
             .sink { [weak self] _ in
                 self?.resizeWindowIfNeeded(animated: true)
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(
+            for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification
+        )
+        .sink { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshSurfaceForAccessibilityChange()
+            }
+        }
+        .store(in: &cancellables)
     }
 
     private func resizeWindowIfNeeded(animated: Bool) {
@@ -161,27 +230,24 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
         BubbleLayout.metrics(
             transcript: model.previewTranscript,
             mode: model.mode,
-            resultLayoutUnits: model.computerUseResult?.layoutUnits ?? 0,
-            resultDisplaySize: model.computerUseResult?.displaySpec?.size
+            resultLayoutUnits: model.resultPresentation?.layoutUnits ?? 0,
+            resultDisplaySize: model.resultPresentation?.displaySpec?.size
         )
     }
 
     private func updateInteractivity(for mode: BubbleMode) {
         guard let window else { return }
-        let isInteractive = isInteractive(mode: mode)
-        window.ignoresMouseEvents = !isInteractive
+        let policy = BubbleWindowInteractivity.policy(for: mode)
+        window.ignoresMouseEvents = !policy.acceptsMouseEvents
 
-        if isInteractive {
+        if policy.activatesApp {
+            guard lastActivationMode != mode else { return }
+            lastActivationMode = mode
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+        } else {
+            lastActivationMode = nil
         }
-    }
-
-    private func isInteractive(mode: BubbleMode) -> Bool {
-        mode == .editing
-            || mode == .awaitingApproval
-            || mode == .computerUseResult
-            || mode.isComputerUseStatusMode
     }
 
     private func positionFrame(for bubbleSize: CGSize) -> CGRect {
@@ -233,7 +299,7 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
     private func apply(frame: CGRect, to window: NSWindow, animated: Bool) {
         guard animated else {
             window.setFrame(frame, display: true)
-            updateGlassCorner()
+            updateGlassCorner(animated: false)
             return
         }
 
@@ -242,7 +308,7 @@ final class BubbleWindowController: BubblePresenting, ComputerUseActionVisualizi
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
             context.allowsImplicitAnimation = true
             window.animator().setFrame(frame, display: true)
-            updateGlassCorner()
+            updateGlassCorner(animated: true)
         }
     }
 

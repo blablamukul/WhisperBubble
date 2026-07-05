@@ -6,17 +6,42 @@ WhisperBubble is intentionally small and native.
 
 - `App/WhisperBubbleApp.swift` owns the menu bar scene, app delegate, hotkey
   registration, and app lifetime hooks.
-- `Views/MenuView.swift` renders settings, status checks, shortcut recording,
-  Launch at Login, and glass tuning.
+- `Views/MenuView.swift` renders the slim menu-bar popover: aggregate health,
+  targeted Fix action, quick mode/language, Full Access, History, Tutorial,
+  Settings, and Quit.
+- `Views/SettingsView.swift` owns the native Settings scene for general,
+  dictation, provider, computer-use, personalization, metrics, and advanced
+  preferences.
+- `Views/HistoryView.swift` renders the standard dictation history window.
+- `Views/TutorialView.swift` renders the first-run/tutorial walkthrough in a
+  small standalone window hosted by `Services/TutorialWindowController.swift`.
 - `Views/BubbleView.swift` renders the floating Liquid Glass dictation bubble.
 - `Views/EditableTranscriptView.swift` bridges an AppKit `NSTextView` into the
   bubble for release-with-review editing before insertion.
+- `Services/GlobalHotKey.swift` registers regular global key chords through
+  Carbon and modifier-only shortcuts such as Fn or right Command through a
+  listen-only `CGEventTap`. `Services/ShortcutRecorder.swift` records both
+  key-down chords and modifier-only `flagsChanged` shortcuts.
 - `Services/BubbleWindowController.swift` owns the borderless floating window
   and positions it near the focused input.
 - `Services/AudioCaptureService.swift` captures microphone audio and converts it
   to 24 kHz mono PCM.
+- `Services/RealtimeSessionCoordinator.swift` implements the PRD-facing
+  `DictationSession` abstraction held by `WhisperBubbleModel.currentSession`.
+  It owns the push-to-talk realtime session lifecycle: audio capture, buffered
+  attach, one retry, offline fallback, completion fallback timers, hands-free
+  silence, cancellation, and prewarm keepalive.
 - `Services/RealtimeWhisperClient.swift` streams audio to the realtime
-  transcription websocket.
+  transcription websocket. The coordinator can keep a prewarmed client alive
+  with websocket pings and attach the first push-to-talk audio buffer to it
+  when the config/language identity still matches.
+- `Services/FallbackTranscriptionService.swift` runs on-device speech
+  recognition when realtime cannot produce a final transcript.
+- `Services/InsertionService.swift` is the model-facing insertion seam over the
+  Accessibility bridge's tiered AX-value and pasteboard strategies.
+- `Services/FormFillResolver.swift` maps LLM form-fill assignments to visible
+  field candidates with pure label scoring before the Accessibility bridge
+  applies values/actions.
 - `Services/AccessibilityBridge.swift` reads the focused element and pastes the
   final transcript. It also builds compact Accessibility snapshots for form
   filling, associates nearby visible labels with input fields, and can set
@@ -27,6 +52,19 @@ WhisperBubble is intentionally small and native.
 - `Services/LLMDebugTraceStore.swift` writes request/response traces for LLM
   operations under the app support directory so prompt inputs and raw provider
   outputs can be inspected after a run.
+- `Services/ComputerUseRoutineStore.swift` persists saved computer-use
+  routines locally. Routines store the original goal, app context, compact
+  successful trace, and successful turn count.
+- `Services/ComputerUseCoordinator.swift` owns computer-use orchestration that
+  used to live in the model: browser/AX backend setup, routine replay, loop
+  status events, approval pauses, result-card persistence, and saved-routine
+  drafts. `WhisperBubbleModel` remains the SwiftUI-facing state facade.
+- `Services/DictationCompletionCoordinator.swift` owns post-transcription
+  routing, rewrite/revision, form fill, editable review acceptance, insert
+  history, and late full-transcript replacement. The model's coordinator
+  conformance glue lives in `Models/WhisperBubbleModel+Coordinators.swift`;
+  settings and history facade methods live in
+  `Models/WhisperBubbleModel+Settings.swift`.
 - `Services/KeychainSecretStore.swift` stores local provider secrets such as the
   Gemini API key in the macOS Keychain.
 - `Models/DictationCommand.swift` parses local command suffixes such as
@@ -35,13 +73,25 @@ WhisperBubble is intentionally small and native.
   form-fill commands for the model layer.
 - `Models/AppDictationProfile.swift` maps common frontmost apps to lightweight
   rewrite style hints.
-- `Services/LLMService.swift` runs optional rewrite passes through Azure OpenAI
-  or Gemini. It also owns structured JSON planners for intent routing,
-  last-insert correction, form fill, and computer-use agent turns.
+- `Services/LLMService.swift` is the small facade for optional rewrite passes,
+  intent routing, Ask Mode answers, last-insert correction, form fill, goal
+  extraction, and computer-use agent turns. `Services/LLMProviderClients.swift`
+  owns the provider-specific Azure/OpenAI and Gemini payload builders, prompt
+  contracts, streaming handlers, and response decoding.
+  `Services/ChatCompletionTransport.swift` contains the shared Azure
+  chat-completions and Gemini generate-content transport seam for auth, request
+  shape, retry/trace execution, and response extraction. `Models/AskModels.swift`
+  contains the Ask request/response contracts and prompt builder used by both
+  streaming and enrichment calls.
+- `Services/DictationHistoryStore.swift` persists the last 50 dictation
+  outcomes locally when history is enabled. Secure-input captures are skipped.
+- `Services/MetricsStore.swift` stores local-only counters and histograms under
+  Application Support.
 - `Models/IntentRouter.swift` runs the active hybrid router. It keeps
   deterministic command parsing as the first gate, calls a lite LLM only for
   context-supported ambiguous cases, and applies code-owned risk policy before
-  actions are executed.
+  actions are executed. Leading computer-use verbs only go to the LLM when the
+  spoken object token-matches visible controls.
 - `Services/ComputerUseAgentLoop.swift` is the provider-neutral computer-use
   loop. It owns observe/plan/act turn limits, action normalization, approval
   pauses, provider JSON decoding, trace writes, and the adapter seam for future
@@ -52,8 +102,10 @@ WhisperBubble is intentionally small and native.
 
 ## Realtime API
 
-The Codex proxy URL is derived from `~/.codex/config.toml`. For the local proxy
-the websocket URL becomes:
+The Codex proxy URL is derived from `~/.codex/config.toml`. The config provider
+caches the parsed value by file modification time, then refreshes during health
+checks and before each dictation so live edits apply without an app restart. For
+the local proxy the websocket URL becomes:
 
 ```text
 ws://127.0.0.1:37373/openai/v1/realtime?api-version=2025-04-01-preview&intent=transcription
@@ -82,7 +134,10 @@ The session update uses:
 
 When the language setting is automatic, WhisperBubble omits the language hint.
 Manual language choices add the corresponding language code to the transcription
-object.
+object. WhisperBubble does not send a realtime transcription `prompt` parameter:
+the current realtime model/proxy path rejects it. English script enforcement is
+therefore handled after the final transcript by `TranscriptScriptRepair`, before
+the text is routed to insertion, rewrite, Ask, or computer-use flows.
 
 ## Rewrite API
 
@@ -155,8 +210,12 @@ Computer-use commands end with `computer bubble`, `control bubble`, or
 in the command word, such as `click submit bubble`, are also routed to app
 control. Simple URL navigation requests are handled by a local shortcut before
 the agent loop so they do not fail after opening a browser tab.
+Saved routines are invoked with `run <routine name> bubble` or
+`routine <routine name> bubble`. Replay injects the saved successful trace as
+`routine_prior` in the provider request, but the loop still observes the
+current app, verifies each turn, and applies the same approval policy.
 
-The loop is:
+`ComputerUseCoordinator` runs the loop:
 
 1. capture observation: full Accessibility tree, filtered executable controls,
    focused/window/app context, visible text, diff metadata, previous action
@@ -176,13 +235,27 @@ under the same local executor and risk checks.
 
 High-risk computer-use actions such as submit, send, delete, purchase, pay, or
 book show an interactive approval state in the same native floating bubble
-before execution unless Computer Use Full Access is enabled. The floating bubble
-remains clear Liquid Glass on macOS 26 via the `NSGlassEffectView` host;
+before execution unless Computer Use Full Access is enabled. The final
+high-risk decision is based on resolved target labels/roles when available, with
+wordlist hints only for unresolved actions. The floating bubble remains clear
+Liquid Glass on macOS 26 via the `NSGlassEffectView` host;
 approval and review modes only make the same panel interactive. While the
 agent loop runs, the bubble shows the stage, step count, access mode, current
-action, and goal summary so the user can see what the loop is doing. Simple
-action completions close quickly, while answer and artifact completions remain
-open with copy and dismiss controls.
+action, and goal summary so the user can see what the loop is doing. Successful
+agent completions use the shared result-card surface so they can be copied,
+dismissed, or saved as routines.
+
+Ask Mode has three entry points: explicit `ask bubble` / `question bubble`
+suffixes, double-tap-and-hold on the push-to-talk shortcut, and an optional
+dedicated shortcut configured in Settings. Ask requests include the
+frontmost app, window title, selected text, capped visible text, and an
+in-memory Q/A thread while the answer card remains open. Ask streams a plain
+text answer into the result card first, then runs a structured enrichment pass
+for optional suggested action and `display_spec`. Mid-stream failures keep any
+partial answer visible with a non-fatal status item. Suggested actions from
+answers route into the existing computer-use path and keep the same approval
+policy. Plain interrogative utterances in focused text fields still insert;
+interrogative utterances outside editable text fields can route to Ask.
 
 LLM traces are written to:
 
@@ -236,7 +309,16 @@ extension architecture, and phased implementation plan.
 - Commands and rewrite states reuse the same bubble instead of opening modal UI.
 - Holding the review modifier on release turns the bubble into an editable
   `NSTextView` review panel before insertion.
-- The bubble uses native `glassEffect` on macOS 26 and material fallback on
-  earlier systems.
+- The bubble uses a window-level `NSGlassEffectView` on macOS 26 and material
+  fallback on earlier systems. SwiftUI `.glassEffect` is intentionally not used
+  inside the borderless bubble window. When Reduce Transparency is enabled,
+  the controller removes the window-level glass surface and lets the SwiftUI
+  bubble draw an opaque rounded system-background fallback.
+- While listening, a small command feedback pill appears when the current
+  transcript ends with a recognized command suffix.
+- Hands-free dictation shows a lock glyph and stops on a tap, Escape, or the
+  configurable silence detector after transcript deltas have arrived.
 - On macOS 26, the bubble surface is only the system glass shape; custom
   opacity, highlight, stroke, and shadow layers are intentionally avoided.
+  Interactive bubble buttons use system glass button styles where available,
+  with bordered fallbacks on earlier macOS versions.

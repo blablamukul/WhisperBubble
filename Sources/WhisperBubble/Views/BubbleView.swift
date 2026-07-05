@@ -7,22 +7,26 @@ struct BubbleView: View {
     var body: some View {
         let targetSubtitle = subtitle
         let previewText = model.transcript.isEmpty ? targetSubtitle : model.previewTranscript
-        let computerUseResult = model.computerUseResult
+        let resultPresentation = model.resultPresentation
+        let showsCommandFeedback = model.commandFeedback != nil && model.mode.showsLiveCommandFeedback
         let metrics = BubbleLayout.metrics(
             transcript: previewText,
             mode: model.mode,
-            resultLayoutUnits: computerUseResult?.layoutUnits ?? 0,
-            resultDisplaySize: computerUseResult?.displaySpec?.size
+            resultLayoutUnits: resultPresentation?.layoutUnits ?? 0,
+            resultDisplaySize: resultPresentation?.displaySpec?.size,
+            showsCommandFeedback: showsCommandFeedback
         )
 
         Group {
             if model.mode == .editing {
                 editorContent(metrics: metrics)
+            } else if model.mode == .transcriptUpdateAvailable {
+                transcriptUpdateContent(metrics: metrics)
             } else if model.mode == .awaitingApproval {
                 approvalContent(metrics: metrics)
-            } else if let computerUseResult,
-                      model.mode == .computerUseResult {
-                computerUseResultContent(result: computerUseResult, metrics: metrics)
+            } else if let resultPresentation,
+                      model.mode.isResultCardMode {
+                resultContent(result: resultPresentation, metrics: metrics)
             } else if let computerUseStatus = model.computerUseStatus,
                       model.mode.isComputerUseStatusMode {
                 computerUseContent(status: computerUseStatus, metrics: metrics)
@@ -36,6 +40,12 @@ struct BubbleView: View {
         }
         .frame(width: metrics.size.width, height: metrics.size.height)
         .bubbleSurface(cornerRadius: metrics.cornerRadius)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if case .failed = model.mode {
+                model.dismissError()
+            }
+        }
         .animation(.easeInOut(duration: 0.16), value: model.mode)
         .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9, blendDuration: 0.16), value: metrics.size.height)
         .animation(.easeInOut(duration: 0.16), value: metrics.previewLineLimit)
@@ -51,7 +61,11 @@ struct BubbleView: View {
         metrics: BubbleMetrics
     ) -> some View {
         HStack(alignment: metrics.isExpanded ? .top : .center, spacing: 11) {
-            SignalGlyph(level: model.level, mode: model.mode)
+            SignalGlyph(
+                level: model.level,
+                mode: model.mode,
+                isLocked: model.isHandsFreeListening
+            )
                 .frame(width: 28, height: 28)
                 .padding(.top, metrics.isExpanded ? 2 : 0)
 
@@ -67,6 +81,13 @@ struct BubbleView: View {
                     .truncationMode(followsLatestTranscript ? .head : .tail)
                     .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let feedback = model.commandFeedback,
+                   model.mode.showsLiveCommandFeedback {
+                    CommandFeedbackPill(feedback: feedback)
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
 
             Spacer(minLength: 0)
@@ -89,11 +110,8 @@ struct BubbleView: View {
                         .lineLimit(1)
 
                     Text(status.turnText)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.primary.opacity(0.08), in: Capsule(style: .continuous))
 
                     if let adapter = status.adapter {
                         ChromeAdapterBadge(adapter: adapter)
@@ -122,8 +140,8 @@ struct BubbleView: View {
 
                 if !status.goalSummary.isEmpty {
                     Text(status.goalSummary)
-                        .font(.system(size: 10, weight: .regular))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
@@ -134,8 +152,8 @@ struct BubbleView: View {
         .padding(.vertical, metrics.verticalPadding)
     }
 
-    private func computerUseResultContent(
-        result: ComputerUseResultPresentation,
+    private func resultContent(
+        result: ResultPresentation,
         metrics: BubbleMetrics
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -163,18 +181,30 @@ struct BubbleView: View {
 
                 Spacer(minLength: 0)
 
+                if model.canRunSuggestedAskAction {
+                    iconButton("play.fill", help: "Do It") {
+                        model.runSuggestedAskAction()
+                    }
+                }
+
+                if model.canSaveCurrentRoutine {
+                    iconButton("square.and.arrow.down", help: "Save Routine") {
+                        model.saveCurrentRoutine()
+                    }
+                }
+
                 iconButton("doc.on.doc", help: "Copy Result") {
-                    model.copyComputerUseResult()
+                    model.copyResult()
                 }
 
                 iconButton("xmark", help: "Dismiss") {
-                    model.dismissComputerUseResult()
+                    model.dismissResult()
                 }
             }
 
             if let displaySpec = result.displaySpec {
                 ScrollView {
-                    ComputerUseDisplaySpecView(spec: displaySpec)
+                    ResultDisplaySpecView(spec: displaySpec)
                         .frame(maxWidth: metrics.subtitleMaxWidth, alignment: .leading)
                         .padding(.vertical, displaySpec.isDashboard ? 2 : 0)
                 }
@@ -185,7 +215,7 @@ struct BubbleView: View {
                     alignment: .topLeading
                 )
             } else {
-                genericComputerUseResultBody(result: result, metrics: metrics)
+                genericResultBody(result: result, metrics: metrics)
             }
         }
         .padding(.horizontal, metrics.horizontalPadding)
@@ -193,8 +223,8 @@ struct BubbleView: View {
     }
 
     @ViewBuilder
-    private func genericComputerUseResultBody(
-        result: ComputerUseResultPresentation,
+    private func genericResultBody(
+        result: ResultPresentation,
         metrics: BubbleMetrics
     ) -> some View {
         Text(result.summary)
@@ -231,11 +261,11 @@ struct BubbleView: View {
         }
     }
 
-    private func resultSubtitle(for result: ComputerUseResultPresentation) -> String {
-        if model.computerUseResultCopied {
+    private func resultSubtitle(for result: ResultPresentation) -> String {
+        if model.resultCopied {
             return "Copied"
         }
-        return result.displaySubtitle ?? result.sourceAppName.map { "From \($0)" } ?? "Computer Use Result"
+        return result.displaySubtitle ?? result.sourceAppName.map { "From \($0)" } ?? "Result"
     }
 
     private func editorContent(metrics: BubbleMetrics) -> some View {
@@ -308,7 +338,7 @@ struct BubbleView: View {
                 Button(model.approvalRequest?.cancelTitle ?? "Cancel") {
                     model.cancelPendingApproval()
                 }
-                .buttonStyle(.bordered)
+                .bubbleButtonStyle(prominent: false)
                 .controlSize(.small)
 
                 Spacer(minLength: 0)
@@ -316,9 +346,46 @@ struct BubbleView: View {
                 Button(model.approvalRequest?.confirmTitle ?? "Approve") {
                     model.approvePendingAction()
                 }
-                .buttonStyle(.borderedProminent)
+                .bubbleButtonStyle(prominent: true)
                 .controlSize(.small)
             }
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, metrics.verticalPadding)
+    }
+
+    private func transcriptUpdateContent(metrics: BubbleMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                SignalGlyph(level: model.level, mode: model.mode)
+                    .frame(width: 24, height: 24)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 0)
+
+                iconButton("xmark", help: "Keep Current Transcript") {
+                    model.dismissFullTranscriptUpdate()
+                }
+
+                iconButton("arrow.triangle.2.circlepath", help: "Update to Full Transcript") {
+                    model.acceptFullTranscriptUpdate()
+                }
+            }
+
+            Text(model.transcriptUpdateCandidate ?? model.previewTranscript)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, metrics.horizontalPadding)
         .padding(.vertical, metrics.verticalPadding)
@@ -330,7 +397,7 @@ struct BubbleView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .frame(width: 24, height: 24)
         }
-        .buttonStyle(.borderless)
+        .bubbleIconButtonStyle()
         .contentShape(Rectangle())
         .help(help)
     }
@@ -341,18 +408,30 @@ struct BubbleView: View {
             "WhisperBubble"
         case .preparing:
             "Connecting"
+        case .reconnecting:
+            "Reconnecting"
         case .listening:
             "Listening"
+        case .askListening:
+            "Ask"
+        case .offlineListening:
+            "Listening Offline"
         case .finishing:
             "Finishing"
+        case .offlineTranscribing:
+            "Offline Transcript"
         case .editing:
             "Review"
         case .revising:
             "Revising"
         case .inserted:
             "Inserted"
+        case .insertedOffline:
+            "Inserted Offline"
         case .replaced:
             "Replaced"
+        case .transcriptUpdateAvailable:
+            "Update Available"
         case .advancedField:
             "Next Field"
         case .previousField:
@@ -373,8 +452,12 @@ struct BubbleView: View {
             "Approve Action"
         case .controlledApp:
             "Controlled App"
-        case .computerUseResult:
+        case .resultCard:
             "Result"
+        case .askThinking:
+            "Asking"
+        case .askAnswer:
+            "Answer"
         case .blocked:
             "Blocked"
         case .copied:
@@ -402,18 +485,30 @@ struct BubbleView: View {
             return model.shortcutLabel
         case .preparing:
             return "Preparing audio"
+        case .reconnecting:
+            return "Reconnecting..."
         case .listening:
             return "Speak normally"
+        case .askListening:
+            return "Ask a question"
+        case .offlineListening:
+            return "Realtime unavailable; keep speaking"
         case .finishing:
             return "Finalizing transcript"
+        case .offlineTranscribing:
+            return "Using on-device recognition"
         case .editing:
             return model.editableTranscript
         case .revising:
             return "Revising last insert"
         case .inserted:
             return "Done"
+        case .insertedOffline:
+            return "Offline transcript inserted"
         case .replaced:
             return "Last insert replaced"
+        case .transcriptUpdateAvailable:
+            return "A fuller transcript arrived"
         case .advancedField:
             return "Moved focus"
         case .previousField:
@@ -434,8 +529,12 @@ struct BubbleView: View {
             return model.approvalRequest?.preview ?? "Review before continuing"
         case .controlledApp:
             return "Action complete"
-        case .computerUseResult:
-            return model.computerUseResult?.summary ?? "Result ready"
+        case .resultCard:
+            return model.resultPresentation?.summary ?? "Result ready"
+        case .askThinking:
+            return "Thinking"
+        case .askAnswer:
+            return model.resultPresentation?.summary ?? "Answer ready"
         case .blocked(let message):
             return message
         case .copied:
@@ -455,14 +554,69 @@ struct BubbleView: View {
 
 }
 
+private extension View {
+    @ViewBuilder
+    func bubbleButtonStyle(prominent: Bool) -> some View {
+        if #available(macOS 26.0, *) {
+            if prominent {
+                buttonStyle(.glassProminent)
+            } else {
+                buttonStyle(.glass)
+            }
+        } else if prominent {
+            buttonStyle(.borderedProminent)
+        } else {
+            buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    func bubbleIconButtonStyle() -> some View {
+        if #available(macOS 26.0, *) {
+            buttonStyle(.glass)
+        } else {
+            buttonStyle(.borderless)
+        }
+    }
+}
+
 private extension BubbleMode {
     var prefersLatestTranscriptPreview: Bool {
         switch self {
-        case .listening, .finishing:
+        case .listening, .askListening, .offlineListening, .finishing, .offlineTranscribing:
             true
         default:
             false
         }
+    }
+
+    var showsLiveCommandFeedback: Bool {
+        switch self {
+        case .listening, .offlineListening:
+            true
+        default:
+            false
+        }
+    }
+}
+
+private struct CommandFeedbackPill: View {
+    let feedback: DictationCommandFeedback
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: feedback.systemImage)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 12, height: 12)
+
+            Text(feedback.title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
     }
 }
 
@@ -481,7 +635,6 @@ private struct ChromeAdapterBadge: View {
         .foregroundStyle(.primary)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .background(.primary.opacity(0.08), in: Capsule(style: .continuous))
         .help(adapter.accessibilityLabel)
         .accessibilityLabel(adapter.accessibilityLabel)
     }
@@ -499,7 +652,7 @@ private struct ChromeAdapterMark: View {
                 Image(systemName: "app.connected.to.app.below.fill")
                     .font(.system(size: 11, weight: .semibold))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color(red: 0.45, green: 0.68, blue: 1.0))
+                    .foregroundStyle(.secondary)
             }
         }
         .clipShape(Circle())
@@ -534,7 +687,8 @@ enum BubbleLayout {
         transcript: String,
         mode: BubbleMode,
         resultLayoutUnits: Int = 0,
-        resultDisplaySize: ComputerUseDisplaySize? = nil
+        resultDisplaySize: ResultDisplaySize? = nil,
+        showsCommandFeedback: Bool = false
     ) -> BubbleMetrics {
         if mode == .editing {
             let horizontalPadding: CGFloat = 16
@@ -560,7 +714,19 @@ enum BubbleLayout {
             )
         }
 
-        if mode == .computerUseResult {
+        if mode == .transcriptUpdateAvailable {
+            let horizontalPadding: CGFloat = 16
+            return BubbleMetrics(
+                size: CGSize(width: 430, height: 126),
+                previewLineLimit: 3,
+                subtitleMaxWidth: 430 - horizontalPadding * 2,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: 13,
+                cornerRadius: 26
+            )
+        }
+
+        if mode.isResultCardMode {
             let displaySize = resultDisplaySize ?? .compact
             let width: CGFloat
             let maxHeight: CGFloat
@@ -621,10 +787,14 @@ enum BubbleLayout {
 
         let preview = previewSizingText(transcript: transcript, mode: mode)
         let lineLimit = lineLimit(for: preview)
-        let size = size(for: lineLimit)
-        let horizontalPadding: CGFloat = lineLimit > 1 ? 17 : 15
-        let verticalPadding: CGFloat = lineLimit > 1 ? 13 : 0
-        let cornerRadius: CGFloat = lineLimit > 1 ? 24 : size.height / 2
+        let baseSize = size(for: lineLimit)
+        let showsFeedback = showsCommandFeedback && mode.showsLiveCommandFeedback
+        let size = showsFeedback
+            ? CGSize(width: max(baseSize.width, 292), height: baseSize.height + 26)
+            : baseSize
+        let horizontalPadding: CGFloat = lineLimit > 1 || showsFeedback ? 17 : 15
+        let verticalPadding: CGFloat = lineLimit > 1 || showsFeedback ? 13 : 0
+        let cornerRadius: CGFloat = lineLimit > 1 || showsFeedback ? 24 : size.height / 2
 
         return BubbleMetrics(
             size: size,
@@ -686,12 +856,19 @@ enum BubbleLayout {
 private struct SignalGlyph: View {
     let level: Double
     let mode: BubbleMode
+    var isLocked: Bool = false
 
     var body: some View {
         ZStack {
             fallbackGlyphBackground
 
-            if mode == .listening {
+            if isLocked {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.primary)
+                    .transition(.scale(scale: 0.96))
+            } else if mode == .listening || mode == .offlineListening {
                 LevelBars(level: level)
                     .frame(width: 14, height: 15)
                     .transition(.scale(scale: 0.96))
@@ -704,6 +881,7 @@ private struct SignalGlyph: View {
             }
         }
         .animation(.easeInOut(duration: 0.14), value: mode)
+        .animation(.easeInOut(duration: 0.14), value: isLocked)
         .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.78), value: level)
     }
 
@@ -719,17 +897,19 @@ private struct SignalGlyph: View {
         switch mode {
         case .preparing:
             "circle.dotted"
-        case .listening:
+        case .reconnecting:
+            "arrow.triangle.2.circlepath"
+        case .listening, .askListening, .offlineListening:
             "waveform"
-        case .finishing:
+        case .finishing, .offlineTranscribing:
             "text.alignleft"
         case .editing:
             "text.cursor"
         case .revising:
             "wand.and.sparkles"
-        case .inserted:
+        case .inserted, .insertedOffline:
             "checkmark"
-        case .replaced:
+        case .replaced, .transcriptUpdateAvailable:
             "arrow.triangle.2.circlepath"
         case .advancedField:
             "arrow.forward.to.line"
@@ -751,7 +931,11 @@ private struct SignalGlyph: View {
             "checkmark.shield"
         case .controlledApp:
             "cursorarrow.rays"
-        case .computerUseResult:
+        case .resultCard:
+            "text.bubble"
+        case .askThinking:
+            "sparkles"
+        case .askAnswer:
             "text.bubble"
         case .blocked:
             "hand.raised"
@@ -807,17 +991,37 @@ private struct LevelBars: View {
 }
 
 private extension View {
-    @ViewBuilder
     func bubbleSurface(cornerRadius: CGFloat) -> some View {
-        if #available(macOS 26.0, *) {
+        modifier(BubbleSurfaceModifier(cornerRadius: cornerRadius))
+    }
+}
+
+private struct BubbleSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
+                        }
+                }
+        } else if #available(macOS 26.0, *) {
             // Glass is supplied at the window level by NSGlassEffectView; the
             // SwiftUI content stays fully transparent on top of it.
-            self
+            content
         } else {
-            self.background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
-            }
+            content
+                .background {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                }
         }
     }
 }

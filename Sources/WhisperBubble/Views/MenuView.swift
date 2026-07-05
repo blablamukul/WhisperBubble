@@ -1,91 +1,70 @@
+import AppKit
 import SwiftUI
 
 struct MenuView: View {
     @ObservedObject var model: WhisperBubbleModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 32, height: 32)
-                    .background(.thinMaterial, in: Circle())
+            header
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("WhisperBubble")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
-
-                    Text("Hold to dictate")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if model.tutorialVisible {
-                tutorialView
-                Divider()
-                    .opacity(0.45)
-            }
-
-            if !model.setupDismissed && !model.tutorialVisible {
+            if !model.setupDismissed {
                 setupChecklist
                 Divider()
                     .opacity(0.45)
             }
 
-            if !model.tutorialVisible {
-                VStack(spacing: 8) {
-                shortcutEditor
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    healthRow("Status", state: aggregateHealth)
+                    if let issue = firstHealthIssue {
+                        healthFixControl(for: issue)
+                    }
+                }
                 modeControl
                 languageControl
-                voiceCommandToggle
-                commandWordControl
-                Divider()
-                    .opacity(0.45)
-                llmControl
-                Divider()
-                    .opacity(0.45)
-                healthRow("Proxy", state: model.proxyHealth)
-                healthRow(
-                    "Mic",
-                    state: model.isMicrophoneAuthorized ? .ready("Allowed") : .warning("Needs permission")
-                )
-                healthRow(
-                    "Access",
-                    state: model.isAccessibilityTrusted ? .ready("Allowed") : .warning("Needs permission")
-                )
-                healthRow("Focus", state: model.focusHealth)
-                statusRow("Model", value: "gpt-realtime-whisper")
-                launchAtLoginToggle
+                computerUseFullAccessToggle
             }
 
-            HStack(spacing: 8) {
-                Button("Tutorial") {
-                    model.showTutorial()
-                }
-                .buttonStyle(.bordered)
+            Divider()
+                .opacity(0.45)
 
-                Button("Refresh") {
-                    model.prepare()
-                    model.accessibilityBridge.promptForAccessibilityIfNeeded()
-                }
-                .buttonStyle(.borderedProminent)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        model.showSettings()
+                    } label: {
+                        Text("Settings...")
+                    }
+                    .buttonStyle(.bordered)
 
-                Button("Quit") {
-                    NSApp.terminate(nil)
+                    Button("History") {
+                        openWindow(id: "history")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Tutorial") {
+                        model.showTutorial()
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
-                .keyboardShortcut("q")
-            }
-            } else {
-                Button("Skip") {
-                    model.dismissTutorial()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 8) {
+                    Button("Refresh") {
+                        model.prepare()
+                        model.accessibilityBridge.promptForAccessibilityIfNeeded()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button("Quit") {
+                        NSApp.terminate(nil)
+                    }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut("q")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(16)
@@ -96,80 +75,40 @@ struct MenuView: View {
         }
     }
 
-    private var tutorialView: some View {
-        let page = TutorialPage.pages[
-            min(max(model.tutorialPageIndex, 0), TutorialPage.pages.count - 1)
-        ]
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "waveform")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 32, height: 32)
+                .background(.thinMaterial, in: Circle())
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: page.iconName)
-                    .font(.system(size: 20, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("WhisperBubble")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
-                    .frame(width: 38, height: 38)
-                    .background(.thinMaterial, in: Circle())
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(page.title)
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary)
-                    Text(page.subtitle)
-                        .font(.system(size: 12, weight: .regular, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(page.examples, id: \.self) { example in
-                    HStack(spacing: 7) {
-                        Image(systemName: "quote.opening")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 14)
-                        Text(example)
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                    }
-                }
-            }
-            .padding(.leading, 2)
-
-            HStack(spacing: 8) {
-                pageDots
-
-                Spacer(minLength: 0)
-
-                Button("Skip") {
-                    model.dismissTutorial()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button(model.tutorialPageIndex == TutorialPage.pages.count - 1 ? "Done" : "Next") {
-                    model.advanceTutorial()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                Text(model.shortcutLabel)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
-        .padding(14)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .transition(.opacity.combined(with: .scale(scale: 0.985)))
-        .animation(.easeInOut(duration: 0.18), value: model.tutorialPageIndex)
     }
 
-    private var pageDots: some View {
-        HStack(spacing: 5) {
-            ForEach(TutorialPage.pages.indices, id: \.self) { index in
-                Capsule(style: .continuous)
-                    .fill(index == model.tutorialPageIndex ? Color.primary : Color.secondary.opacity(0.32))
-                    .frame(width: index == model.tutorialPageIndex ? 16 : 5, height: 5)
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: model.tutorialPageIndex)
+    private var aggregateHealth: HealthState {
+        let checks: [HealthState] = [
+            model.shortcutHealth,
+            model.proxyHealth,
+            model.isMicrophoneAuthorized ? .ready("Mic ready") : .warning("Mic permission"),
+            model.isAccessibilityTrusted ? .ready("Access ready") : .warning("Access permission"),
+            model.focusHealth
+        ]
+
+        return checks.first {
+            if case .warning = $0 { return true }
+            return false
+        } ?? .ready("All systems ready")
     }
 
     private var shortcutEditor: some View {
@@ -489,13 +428,58 @@ struct MenuView: View {
                 if case .ready = model.focusHealth { return true }
                 return false
             }())
-            setupRow("Shortcut", isReady: !model.shortcutLabel.isEmpty)
+            setupRow("Shortcut", isReady: {
+                if case .ready = model.shortcutHealth { return true }
+                return false
+            }())
             Button("Show Tutorial") {
                 model.showTutorial()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private var firstHealthIssue: MenuHealthIssue? {
+        if model.shortcutHealth.isWarning { return .shortcut }
+        if model.proxyHealth.isWarning { return .proxy }
+        if !model.isMicrophoneAuthorized { return .microphone }
+        if !model.isAccessibilityTrusted { return .accessibility }
+        if model.focusHealth.isWarning { return .focus }
+        return nil
+    }
+
+    @ViewBuilder
+    private func healthFixControl(for issue: MenuHealthIssue) -> some View {
+        switch issue {
+        case .shortcut:
+            Button {
+                model.showSettings()
+            } label: {
+                Text("Fix")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .proxy, .focus:
+            Button("Fix") {
+                model.refreshHealth()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .microphone:
+            Button("Fix") {
+                model.prepare()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .accessibility:
+            Button("Fix") {
+                model.accessibilityBridge.promptForAccessibilityIfNeeded()
+                model.refreshHealth()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
     }
 
@@ -582,5 +566,22 @@ struct MenuView: View {
                 .lineLimit(1)
         }
         .font(.system(size: 12, design: .rounded))
+    }
+}
+
+private enum MenuHealthIssue {
+    case shortcut
+    case proxy
+    case microphone
+    case accessibility
+    case focus
+}
+
+private extension HealthState {
+    var isWarning: Bool {
+        if case .warning = self {
+            return true
+        }
+        return false
     }
 }

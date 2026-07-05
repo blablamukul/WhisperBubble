@@ -1,6 +1,6 @@
 import Foundation
 
-enum ComputerUseDisplayTone: String, Codable, Equatable, CaseIterable {
+enum ResultDisplayTone: String, Codable, Equatable, CaseIterable, Sendable {
     case neutral
     case blue
     case green
@@ -12,13 +12,13 @@ enum ComputerUseDisplayTone: String, Codable, Equatable, CaseIterable {
     case sport
 }
 
-enum ComputerUseDisplaySize: String, Codable, Equatable, CaseIterable {
+enum ResultDisplaySize: String, Codable, Equatable, CaseIterable, Sendable {
     case compact
     case standard
     case large
 }
 
-enum ComputerUseDisplayBlockType: String, Codable, Equatable, CaseIterable {
+enum ResultDisplayBlockType: String, Codable, Equatable, CaseIterable, Sendable {
     case text
     case hero
     case heroMetric = "hero_metric"
@@ -38,11 +38,11 @@ enum ComputerUseDisplayBlockType: String, Codable, Equatable, CaseIterable {
     case section
 }
 
-struct ComputerUseDisplayItem: Equatable, Codable {
+struct ResultDisplayItem: Equatable, Codable, Sendable {
     let label: String
     let value: String
     let detail: String
-    let tone: ComputerUseDisplayTone
+    let tone: ResultDisplayTone
     let title: String
     let subtitle: String
     let caption: String
@@ -74,8 +74,8 @@ struct ComputerUseDisplayItem: Equatable, Codable {
         ]
     }
 
-    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ComputerUseDisplayItem? {
-        let item = ComputerUseDisplayItem(
+    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ResultDisplayItem? {
+        let item = ResultDisplayItem(
             label: DisplaySpecSanitizer.string(object["label"], maxLength: 48),
             value: DisplaySpecSanitizer.string(object["value"], maxLength: version >= 2 ? 140 : 96),
             detail: DisplaySpecSanitizer.string(object["detail"], maxLength: version >= 2 ? 220 : 120),
@@ -90,8 +90,8 @@ struct ComputerUseDisplayItem: Equatable, Codable {
     }
 }
 
-struct ComputerUseDisplayBlock: Equatable, Codable {
-    let type: ComputerUseDisplayBlockType
+struct ResultDisplayBlock: Equatable, Codable, Sendable {
+    let type: ResultDisplayBlockType
     let title: String
     let text: String
     let value: String
@@ -102,8 +102,8 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
     let homeScore: String
     let away: String
     let awayScore: String
-    let tone: ComputerUseDisplayTone
-    let items: [ComputerUseDisplayItem]
+    let tone: ResultDisplayTone
+    let items: [ResultDisplayItem]
     let headers: [String]
     let rows: [[String]]
 
@@ -181,7 +181,7 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
         ]
     }
 
-    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ComputerUseDisplayBlock? {
+    static func fromJSON(_ object: [String: Any], version: Int = 1) -> ResultDisplayBlock? {
         guard let type = DisplaySpecSanitizer.blockType(object["type"]) else {
             return nil
         }
@@ -198,7 +198,7 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
             maxLength: version >= 2 ? 140 : 64
         )
 
-        let block = ComputerUseDisplayBlock(
+        let block = ResultDisplayBlock(
             type: type,
             title: DisplaySpecSanitizer.string(object["title"], maxLength: 72),
             text: DisplaySpecSanitizer.string(object["text"], maxLength: version >= 2 ? 900 : 420, preservesNewlines: true),
@@ -219,16 +219,16 @@ struct ComputerUseDisplayBlock: Equatable, Codable {
     }
 }
 
-struct ComputerUseDisplaySpec: Equatable, Codable {
+struct ResultDisplaySpec: Equatable, Codable, Sendable {
     let version: Int
     let surface: String
     let title: String
     let subtitle: String
-    let tone: ComputerUseDisplayTone
-    let size: ComputerUseDisplaySize
+    let tone: ResultDisplayTone
+    let size: ResultDisplaySize
     let source: String
     let timestamp: String
-    let blocks: [ComputerUseDisplayBlock]
+    let blocks: [ResultDisplayBlock]
 
     var isRenderable: Bool {
         switch version {
@@ -300,15 +300,15 @@ struct ComputerUseDisplaySpec: Equatable, Codable {
         ]
     }
 
-    static func fromJSON(_ object: [String: Any]) -> ComputerUseDisplaySpec? {
+    static func fromJSON(_ object: [String: Any]) -> ResultDisplaySpec? {
         let rawVersion = DisplaySpecSanitizer.int(object["version"])
         let version = rawVersion == 0 ? 1 : rawVersion
         let surface = DisplaySpecSanitizer.string(object["surface"], maxLength: 32)
         let blocks = ((object["blocks"] as? [[String: Any]]) ?? [])
             .prefix(version >= 2 ? 10 : 6)
-            .compactMap { ComputerUseDisplayBlock.fromJSON($0, version: version) }
+            .compactMap { ResultDisplayBlock.fromJSON($0, version: version) }
 
-        let spec = ComputerUseDisplaySpec(
+        let spec = ResultDisplaySpec(
             version: version,
             surface: surface.isEmpty ? "result_card" : surface,
             title: DisplaySpecSanitizer.string(object["title"], maxLength: 72),
@@ -324,7 +324,7 @@ struct ComputerUseDisplaySpec: Equatable, Codable {
     }
 }
 
-private extension ComputerUseDisplayBlock {
+private extension ResultDisplayBlock {
     var copyLines: [String] {
         switch type {
         case .text, .quote:
@@ -362,7 +362,7 @@ private extension ComputerUseDisplayBlock {
     }
 }
 
-private extension ComputerUseDisplayItem {
+private extension ResultDisplayItem {
     var copyLine: String {
         let primary = title.nilIfBlank ?? label.nilIfBlank ?? value.nilIfBlank ?? detail
         var secondaryParts = [String]()
@@ -443,29 +443,29 @@ private enum DisplaySpecSanitizer {
         return 0
     }
 
-    static func tone(_ value: Any?) -> ComputerUseDisplayTone {
+    static func tone(_ value: Any?) -> ResultDisplayTone {
         guard let raw = value as? String else { return .neutral }
-        return ComputerUseDisplayTone(
+        return ResultDisplayTone(
             rawValue: raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
         ) ?? .neutral
     }
 
-    static func displaySize(_ value: Any?, version: Int) -> ComputerUseDisplaySize {
+    static func displaySize(_ value: Any?, version: Int) -> ResultDisplaySize {
         guard let raw = value as? String else {
             return version >= 2 ? .standard : .compact
         }
-        return ComputerUseDisplaySize(
+        return ResultDisplaySize(
             rawValue: raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
         ) ?? (version >= 2 ? .standard : .compact)
     }
 
-    static func blockType(_ value: Any?) -> ComputerUseDisplayBlockType? {
+    static func blockType(_ value: Any?) -> ResultDisplayBlockType? {
         guard let raw = value as? String else { return nil }
-        return ComputerUseDisplayBlockType(
+        return ResultDisplayBlockType(
             rawValue: raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -474,10 +474,10 @@ private enum DisplaySpecSanitizer {
         )
     }
 
-    static func items(_ value: Any?, maxItems: Int, version: Int) -> [ComputerUseDisplayItem] {
+    static func items(_ value: Any?, maxItems: Int, version: Int) -> [ResultDisplayItem] {
         ((value as? [[String: Any]]) ?? [])
             .prefix(maxItems)
-            .compactMap { ComputerUseDisplayItem.fromJSON($0, version: version) }
+            .compactMap { ResultDisplayItem.fromJSON($0, version: version) }
     }
 
     static func stringArray(_ value: Any?, maxItems: Int, maxLength: Int) -> [String] {

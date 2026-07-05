@@ -160,6 +160,22 @@ enum ComputerUseBrowserHostPolicyStore {
         UserDefaults.standard.set(Array(blocked).sorted(), forKey: blockedHostsKey)
     }
 
+    static func removeAllowed(_ host: String) {
+        let normalized = normalizeHost(host)
+        guard !normalized.isEmpty else { return }
+        var allowed = Set(UserDefaults.standard.stringArray(forKey: allowedHostsKey) ?? [])
+        allowed.remove(normalized)
+        UserDefaults.standard.set(Array(allowed).sorted(), forKey: allowedHostsKey)
+    }
+
+    static func removeBlocked(_ host: String) {
+        let normalized = normalizeHost(host)
+        guard !normalized.isEmpty else { return }
+        var blocked = Set(UserDefaults.standard.stringArray(forKey: blockedHostsKey) ?? [])
+        blocked.remove(normalized)
+        UserDefaults.standard.set(Array(blocked).sorted(), forKey: blockedHostsKey)
+    }
+
     private static func normalizeHost(_ value: String) -> String {
         value
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -797,7 +813,7 @@ enum BrowserDOMSnapshotNormalizer {
         let role = node.role.lowercased()
         let type = node.type.lowercased()
 
-        if ["button", "link", "menuitem", "tab"].contains(role) || ["button", "a"].contains(tag) {
+        if ["button", "link", "menuitem", "option", "tab"].contains(role) || ["button", "a"].contains(tag) {
             actions.append(contentsOf: [.click, .focus])
         }
         if tag == "select" || role == "combobox" || role == "listbox" {
@@ -907,7 +923,7 @@ enum ComputerUseBrowserActionRouter {
             return webTargetIDs.contains(action.elementID)
         }
         switch action.normalizedAction {
-        case "wait", "observe", "screenshot":
+        case "press_key", "scroll", "wait", "observe", "screenshot":
             return true
         default:
             return false
@@ -1010,12 +1026,15 @@ enum ComputerUseBrowserNavigationRewriter {
     }
 
     private static func navigationURL(from value: String) -> URL? {
-        let compact = value
+        let trimmed = value
             .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
-        guard !compact.isEmpty else { return nil }
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        else {
+            return nil
+        }
 
-        let raw = compact.contains("://") ? compact : "https://\(compact)"
+        let raw = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         guard let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
