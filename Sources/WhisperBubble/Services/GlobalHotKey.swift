@@ -2,6 +2,10 @@ import Carbon
 import Foundation
 
 final class GlobalHotKey {
+    static let eventSignature = fourCharCode("WBPT")
+    static let handledStatus = OSStatus(noErr)
+    static let ignoredStatus = OSStatus(eventNotHandledErr)
+
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private var eventTap: CFMachPort?
@@ -9,6 +13,7 @@ final class GlobalHotKey {
     private var modifierOnlyKeyCode: UInt32?
     private var modifierOnlyModifier: UInt32?
     private var modifierOnlyIsDown = false
+    private let identifier: UInt32
     private let onPress: () -> Void
     private let onRelease: (UInt32) -> Void
 
@@ -19,6 +24,7 @@ final class GlobalHotKey {
         onPress: @escaping () -> Void,
         onRelease: @escaping (UInt32) -> Void
     ) throws {
+        self.identifier = identifier
         self.onPress = onPress
         self.onRelease = onRelease
 
@@ -36,8 +42,22 @@ final class GlobalHotKey {
         let handlerStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData in
-                guard let userData else { return noErr }
+                guard let userData else { return GlobalHotKey.ignoredStatus }
                 let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userData).takeUnretainedValue()
+                guard let event,
+                      let eventHotKeyID = GlobalHotKey.eventHotKeyID(from: event)
+                else {
+                    return GlobalHotKey.ignoredStatus
+                }
+
+                let handlerStatus = GlobalHotKey.eventHandlerStatus(
+                    for: eventHotKeyID,
+                    registeredIdentifier: hotKey.identifier
+                )
+                guard handlerStatus == noErr else {
+                    return handlerStatus
+                }
+
                 let kind = GetEventKind(event)
                 if kind == UInt32(kEventHotKeyPressed) {
                     hotKey.onPress()
@@ -55,7 +75,7 @@ final class GlobalHotKey {
             throw GlobalHotKeyError.handlerRegistrationFailed(handlerStatus)
         }
 
-        let hotKeyID = EventHotKeyID(signature: Self.fourCharCode("WBPT"), id: identifier)
+        let hotKeyID = EventHotKeyID(signature: Self.eventSignature, id: identifier)
         let hotKeyStatus = RegisterEventHotKey(
             keyCode,
             modifiers,
@@ -125,6 +145,23 @@ final class GlobalHotKey {
         }
     }
 
+    static func shouldHandleHotKeyEvent(
+        _ eventHotKeyID: EventHotKeyID,
+        registeredIdentifier: UInt32
+    ) -> Bool {
+        eventHotKeyID.signature == eventSignature
+            && eventHotKeyID.id == registeredIdentifier
+    }
+
+    static func eventHandlerStatus(
+        for eventHotKeyID: EventHotKeyID,
+        registeredIdentifier: UInt32
+    ) -> OSStatus {
+        shouldHandleHotKeyEvent(eventHotKeyID, registeredIdentifier: registeredIdentifier)
+            ? handledStatus
+            : ignoredStatus
+    }
+
     func unregister() {
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
@@ -153,6 +190,21 @@ final class GlobalHotKey {
 
     private static func fourCharCode(_ string: String) -> OSType {
         string.utf8.reduce(0) { ($0 << 8) + OSType($1) }
+    }
+
+    private static func eventHotKeyID(from event: EventRef) -> EventHotKeyID? {
+        var hotKeyID = EventHotKeyID()
+        let status = GetEventParameter(
+            event,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &hotKeyID
+        )
+        guard status == noErr else { return nil }
+        return hotKeyID
     }
 }
 

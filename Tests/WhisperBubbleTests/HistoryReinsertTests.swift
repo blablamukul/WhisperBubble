@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class HistoryReinsertTests: XCTestCase {
-    func testFailedHistoryReinsertShowsStickyFailureState() async {
+    func testFailedHistoryReinsertSchedulesFailureDismissal() async {
         let model = WhisperBubbleModel()
         model.historyEnabled = false
         model.insertionService = InsertionService(
@@ -27,6 +27,7 @@ final class HistoryReinsertTests: XCTestCase {
             }
             return false
         }
+        XCTAssertNotNil(model.closeTimer)
     }
 
     private func eventually(

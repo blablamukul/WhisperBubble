@@ -12,6 +12,8 @@ enum TranscriptionCompletionSource {
 
 @MainActor
 final class WhisperBubbleModel: ObservableObject {
+    static let failureAutoDismissDelay: TimeInterval = 4.0
+
     @Published var mode: BubbleMode = .idle
     @Published var transcript: String = ""
     @Published private(set) var previewTranscript: String = ""
@@ -276,7 +278,7 @@ final class WhisperBubbleModel: ObservableObject {
         dictationCompletionCoordinator.complete(with: text, source: source)
     }
 
-    func fail(_ message: String, closeDelay: TimeInterval? = nil) {
+    func fail(_ message: String, closeDelay: TimeInterval? = WhisperBubbleModel.failureAutoDismissDelay) {
         let friendlyMessage = Self.friendlyErrorMessage(message)
         currentSession.cancel()
         endUserInitiatedActivity()

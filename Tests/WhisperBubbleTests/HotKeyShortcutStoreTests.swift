@@ -4,6 +4,51 @@ import XCTest
 @testable import WhisperBubble
 
 final class HotKeyShortcutStoreTests: XCTestCase {
+    func testGlobalHotKeyEventsAreScopedToRegisteredIdentifier() {
+        XCTAssertTrue(
+            GlobalHotKey.shouldHandleHotKeyEvent(
+                EventHotKeyID(signature: GlobalHotKey.eventSignature, id: 1),
+                registeredIdentifier: 1
+            )
+        )
+        XCTAssertFalse(
+            GlobalHotKey.shouldHandleHotKeyEvent(
+                EventHotKeyID(signature: GlobalHotKey.eventSignature, id: 2),
+                registeredIdentifier: 1
+            )
+        )
+        XCTAssertFalse(
+            GlobalHotKey.shouldHandleHotKeyEvent(
+                EventHotKeyID(signature: OSType(0x58585858), id: 1),
+                registeredIdentifier: 1
+            )
+        )
+    }
+
+    func testGlobalHotKeyIgnoresSiblingEventsWithoutConsumingThem() {
+        XCTAssertEqual(
+            GlobalHotKey.eventHandlerStatus(
+                for: EventHotKeyID(signature: GlobalHotKey.eventSignature, id: 1),
+                registeredIdentifier: 1
+            ),
+            GlobalHotKey.handledStatus
+        )
+        XCTAssertEqual(
+            GlobalHotKey.eventHandlerStatus(
+                for: EventHotKeyID(signature: GlobalHotKey.eventSignature, id: 2),
+                registeredIdentifier: 1
+            ),
+            GlobalHotKey.ignoredStatus
+        )
+        XCTAssertEqual(
+            GlobalHotKey.eventHandlerStatus(
+                for: EventHotKeyID(signature: OSType(0x58585858), id: 1),
+                registeredIdentifier: 1
+            ),
+            GlobalHotKey.ignoredStatus
+        )
+    }
+
     func testModifierOnlyShortcutsDisplayWithoutDuplicatingModifierName() {
         let shortcut = HotKeyShortcut(
             keyCode: UInt32(kVK_RightCommand),
