@@ -1240,13 +1240,80 @@ function snapshotNode(element) {
 }
 
 function findTarget(action) {
-  const stableKey = action.stable_key || action.node_key || action.dom_path || "";
-  if (!stableKey) {
+  const stableKey = action.stable_key || action.node_key || "";
+  const domPath = action.dom_path || "";
+  if (!stableKey && !domPath) {
     return null;
   }
 
-  return Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR))
-    .find((element) => stableKeyFor(element) === stableKey || domPathFor(element) === stableKey) || null;
+  const candidates = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+  const visibleCandidates = candidates.filter(isVisible);
+
+  if (stableKey) {
+    const exact = visibleCandidates.find((element) => stableKeyFor(element) === stableKey)
+      || candidates.find((element) => stableKeyFor(element) === stableKey);
+    if (exact) {
+      return exact;
+    }
+  }
+
+  if (domPath) {
+    if (typeof document.querySelector === "function") {
+      let direct = null;
+      try {
+        direct = document.querySelector(domPath);
+      } catch (_error) {
+        direct = null;
+      }
+      if (direct) {
+        return direct;
+      }
+    }
+    const byPath = candidates.find((element) => domPathFor(element) === domPath);
+    if (byPath) {
+      return byPath;
+    }
+  }
+
+  // Re-rendering pages regenerate ids/test ids, which changes the exact
+  // stable key even though the control is still present (Google Flights does
+  // this on every form state change). Match a fresh visible instance by
+  // accessible name before reporting the target missing.
+  return findTargetByAccessibleName(action, visibleCandidates);
+}
+
+function findTargetByAccessibleName(action, visibleCandidates) {
+  const wantedNames = [];
+  const stableKey = String(action.stable_key || action.node_key || "");
+  const separatorIndex = stableKey.indexOf(":");
+  if (separatorIndex > 0 && separatorIndex < stableKey.length - 1) {
+    wantedNames.push(stableKey.slice(separatorIndex + 1).trim().toLowerCase());
+  }
+  const label = String(action.label || "").trim().toLowerCase();
+  if (label) {
+    wantedNames.push(label);
+  }
+  const usableNames = wantedNames.filter((name) => name.length > 1);
+  if (usableNames.length === 0) {
+    return null;
+  }
+
+  const nameMatches = (name, wanted) =>
+    name === wanted || name.includes(wanted) || wanted.includes(name);
+
+  return visibleCandidates.find((element) => {
+    const names = [
+      element.getAttribute("aria-label"),
+      labelFor(element),
+      element.getAttribute("placeholder"),
+      element.getAttribute("title"),
+      textPreview(element)
+    ]
+      .filter(Boolean)
+      .map((value) => String(value).trim().toLowerCase())
+      .filter((value) => value.length > 1);
+    return usableNames.some((wanted) => names.some((name) => nameMatches(name, wanted)));
+  }) || null;
 }
 
 function setTextLikeValue(action, element, text, replace) {

@@ -26,6 +26,13 @@ protocol ComputerUseActionExecuting: AnyObject {
 @MainActor
 protocol ComputerUseAgentProvider {
     func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision
+    func finalizeResult(for request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec?
+}
+
+extension ComputerUseAgentProvider {
+    func finalizeResult(for request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec? {
+        nil
+    }
 }
 
 struct GenericJSONComputerUseAgentProvider: ComputerUseAgentProvider {
@@ -35,6 +42,51 @@ struct GenericJSONComputerUseAgentProvider: ComputerUseAgentProvider {
     func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision {
         try await LLMService(settings: settings, codexConfig: codexConfig)
             .nextComputerUseAgentDecision(request)
+    }
+
+    func finalizeResult(for request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec? {
+        try await LLMService(settings: settings, codexConfig: codexConfig)
+            .finalizeComputerUseResult(request)
+    }
+}
+
+/// Inputs for the post-done display finalization call. Action turns no longer
+/// carry the display_spec grammar; rich result rendering happens here instead.
+struct ComputerUseResultFinalizationRequest: Equatable {
+    let goal: String
+    let summary: String
+    let resultKind: ResultKind
+    let resultTitle: String
+    let resultItems: [ResultItem]
+    let appName: String
+    let pageTitle: String
+    let pageText: String
+    let visibleText: [String]
+
+    init(
+        goal: String,
+        summary: String,
+        resultKind: ResultKind,
+        resultTitle: String,
+        resultItems: [ResultItem],
+        appName: String,
+        observation: ComputerUseObservation?
+    ) {
+        self.goal = goal
+        self.summary = summary
+        self.resultKind = resultKind
+        self.resultTitle = resultTitle
+        self.resultItems = resultItems
+        self.appName = appName
+        self.pageTitle = observation?.webSemantics?.pageContent?.title
+            ?? observation?.webSemantics?.page.title
+            ?? ""
+        self.pageText = String((observation?.webSemantics?.pageContent?.text ?? "").prefix(6000))
+        self.visibleText = Array(
+            ((observation?.webSemantics?.visibleText).flatMap { $0.isEmpty ? nil : $0 }
+                ?? observation?.visibleText
+                ?? []).prefix(40)
+        )
     }
 }
 
@@ -61,21 +113,37 @@ struct ComputerUseAgentInput: Equatable {
 }
 
 struct ComputerUseLoopConfiguration: Equatable {
-    var maxTurns: Int = 8
-    var maxActionCount: Int = 30
-    var timeoutSeconds: TimeInterval = 90
+    var maxTurns: Int = 12
+    var maxActionCount: Int = 48
+    var timeoutSeconds: TimeInterval = 240
     var allowsHighRiskActionsWithoutApproval = false
+    var allowsDynamicTurnExtension = true
+
+    /// Turn ceiling when the loop keeps making observable progress. Progressing
+    /// turns extend the soft `maxTurns` budget one turn at a time up to this cap.
+    var hardMaxTurns: Int {
+        allowsDynamicTurnExtension ? maxTurns * 2 : maxTurns
+    }
 
     static let `default` = ComputerUseLoopConfiguration()
 
     static func agentRun(fullAccess: Bool) -> ComputerUseLoopConfiguration {
         ComputerUseLoopConfiguration(
-            maxTurns: fullAccess ? 14 : 10,
-            maxActionCount: fullAccess ? 60 : 40,
-            timeoutSeconds: fullAccess ? 180 : 120,
+            maxTurns: fullAccess ? 20 : 16,
+            maxActionCount: fullAccess ? 90 : 64,
+            timeoutSeconds: fullAccess ? 480 : 360,
             allowsHighRiskActionsWithoutApproval: fullAccess
         )
     }
+}
+
+/// Relative reasoning-effort hint for one provider turn. Clients map this onto
+/// their configured effort/thinking level: `routine` steps down one level,
+/// `elevated` steps up one level.
+enum ComputerUseTurnEffort: String, Equatable {
+    case routine
+    case standard
+    case elevated
 }
 
 enum ComputerUseLoopEvent: Equatable {
@@ -352,6 +420,18 @@ struct ComputerUseAgentAction: Equatable, Codable {
         return copy
     }
 
+    /// Maps provider coordinates from screenshot pixel space into screen points.
+    func scalingCoordinates(dividedBy scale: Double) -> ComputerUseAgentAction {
+        guard scale > 0, scale != 1 else { return self }
+        var copy = self
+        copy.x = x / scale
+        copy.y = y / scale
+        copy.dx = dx / scale
+        copy.dy = dy / scale
+        copy.path = path.map { ComputerUsePoint(x: $0.x / scale, y: $0.y / scale) }
+        return copy
+    }
+
     func dictionaryValue() -> [String: Any] {
         [
             "action": action,
@@ -547,6 +627,9 @@ struct ComputerUseAgentDecision: Equatable {
     var resultTitle: String = ""
     var resultItems: [ResultItem] = []
     var displaySpec: ResultDisplaySpec?
+    /// Provider response id (OpenAI Responses) used to chain reasoning state
+    /// into the next turn. Nil for providers without response chaining.
+    var providerResponseID: String?
 
     static func decodeJSON(_ text: String) throws -> ComputerUseAgentDecision {
         let data = Data(text.utf8)
@@ -631,13 +714,17 @@ struct ComputerUseScreenshot: Equatable {
     let base64Data: String?
     let width: Int
     let height: Int
+    /// Screenshot pixels per screen point. Coordinates returned by the provider
+    /// are in screenshot pixel space and are divided by this before execution.
+    var coordinateScale: Double = 1
 
     func dictionaryValue(includeData: Bool) -> [String: Any] {
         var result: [String: Any] = [
             "path": path ?? "",
             "mime_type": mimeType,
             "width": width,
-            "height": height
+            "height": height,
+            "coordinate_space": "Click/drag coordinates must be given in this screenshot's pixel space."
         ]
         if includeData, let base64Data {
             result["base64_data"] = base64Data
@@ -663,22 +750,49 @@ struct ComputerUseAccessibilityNode: Equatable {
     let actions: [String]
 
     func dictionaryValue() -> [String: Any] {
-        [
+        // Compact provider-facing serialization: empty and default-false fields
+        // are omitted so large trees stay within the provider payload budget.
+        var result: [String: Any] = [
             "id": id,
-            "parent_id": parentID ?? 0,
-            "depth": depth,
-            "role": role,
-            "label": label,
-            "title": title,
-            "placeholder": placeholder,
-            "value_preview": valuePreview ?? "",
-            "frame": frameDescription ?? "",
-            "is_focused": isFocused,
-            "is_selected": isSelected,
-            "is_hidden": isHidden,
-            "is_settable": isSettable,
-            "actions": actions
+            "role": role
         ]
+        if let parentID, parentID != 0 {
+            result["parent_id"] = parentID
+        }
+        if depth != 0 {
+            result["depth"] = depth
+        }
+        if let label = label.nilIfBlank {
+            result["label"] = label
+        }
+        if let title = title.nilIfBlank, title != label {
+            result["title"] = title
+        }
+        if let placeholder = placeholder.nilIfBlank {
+            result["placeholder"] = placeholder
+        }
+        if let valuePreview = valuePreview?.nilIfBlank {
+            result["value_preview"] = valuePreview
+        }
+        if let frameDescription = frameDescription?.nilIfBlank {
+            result["frame"] = frameDescription
+        }
+        if isFocused {
+            result["is_focused"] = true
+        }
+        if isSelected {
+            result["is_selected"] = true
+        }
+        if isHidden {
+            result["is_hidden"] = true
+        }
+        if isSettable {
+            result["is_settable"] = true
+        }
+        if !actions.isEmpty {
+            result["actions"] = actions
+        }
+        return result
     }
 }
 
@@ -829,7 +943,14 @@ struct ComputerUseObservation: Equatable {
     }
 
     func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
-        [
+        // Top-level visible text that the web adapter already reports is
+        // dropped so the same prose is not serialized twice per turn.
+        let webVisibleText = Set((webSemantics?.visibleText ?? []).map { $0.lowercased() })
+        let dedupedVisibleText = webVisibleText.isEmpty
+            ? visibleText
+            : visibleText.filter { !webVisibleText.contains($0.lowercased()) }
+
+        return [
             "turn_index": turnIndex,
             "captured_at": ISO8601DateFormatter().string(from: capturedAt),
             "frontmost_app": [
@@ -840,23 +961,62 @@ struct ComputerUseObservation: Equatable {
             "focused_element_id": focusedElementID ?? 0,
             "preferred_backend": ComputerUseBackendSelector.preferredBackend(for: self).rawValue,
             "controls": controls.map { control in
-                [
+                var entry: [String: Any] = [
                     "id": control.id,
                     "label": control.label,
-                    "role": control.role,
-                    "value_preview": control.valuePreview ?? "",
-                    "frame": control.frameDescription ?? "",
-                    "nearby_text": control.nearbyText,
-                    "is_settable": control.isSettable,
-                    "actions": control.actions
-                ] as [String: Any]
+                    "role": control.role
+                ]
+                if let valuePreview = control.valuePreview?.nilIfBlank {
+                    entry["value_preview"] = valuePreview
+                }
+                if let frame = control.frameDescription?.nilIfBlank {
+                    entry["frame"] = frame
+                }
+                if !control.nearbyText.isEmpty {
+                    entry["nearby_text"] = control.nearbyText
+                }
+                if control.isSettable {
+                    entry["is_settable"] = true
+                }
+                if !control.actions.isEmpty {
+                    entry["actions"] = control.actions
+                }
+                return entry
             },
             "accessibility_tree": nodes.map { $0.dictionaryValue() },
-            "visible_text": visibleText,
+            "visible_text": dedupedVisibleText,
             "web_semantics": webSemantics?.dictionaryValue() ?? [:],
             "screenshot": screenshot?.dictionaryValue(includeData: includeScreenshotData) ?? [:],
             "diff": diff.dictionaryValue()
         ]
+    }
+
+    /// Progressively slimmer copy used when a provider turn fails on payload
+    /// size or latency. Level 1 drops readable page content and halves node
+    /// budgets; level 2 keeps only actionable web nodes and a minimal AX tree.
+    func degraded(level: Int) -> ComputerUseObservation {
+        guard level > 0 else { return self }
+        let nodeBudget = level >= 2 ? 60 : 120
+        let webNodeBudget = level >= 2 ? 40 : 100
+        let textBudget = level >= 2 ? 20 : 40
+        return ComputerUseObservation(
+            turnIndex: turnIndex,
+            capturedAt: capturedAt,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            focusedElementID: focusedElementID,
+            controls: Array(controls.prefix(nodeBudget)),
+            nodes: Array(nodes.prefix(nodeBudget)),
+            visibleText: Array(visibleText.prefix(textBudget)),
+            webSemantics: webSemantics?.degraded(
+                maxNodes: webNodeBudget,
+                includePageContent: false,
+                actionableOnly: level >= 2
+            ),
+            screenshot: screenshot,
+            diff: diff
+        )
     }
 }
 
@@ -870,6 +1030,12 @@ struct ComputerUseAgentProviderRequest: Equatable {
     let appContext: AppContext?
     let observation: ComputerUseObservation
     let previousActionResult: ComputerUseActionExecutionBatch?
+    /// Compact one-line summaries of earlier turns (plan → result), newest last.
+    let turnHistory: [String]
+    /// OpenAI Responses id of the previous turn so server-side reasoning state
+    /// carries across the loop. Ignored by providers without response chaining.
+    let previousResponseID: String?
+    let effort: ComputerUseTurnEffort
 
     init(
         goal: String,
@@ -880,7 +1046,10 @@ struct ComputerUseAgentProviderRequest: Equatable {
         maxTurns: Int,
         appContext: AppContext?,
         observation: ComputerUseObservation,
-        previousActionResult: ComputerUseActionExecutionBatch?
+        previousActionResult: ComputerUseActionExecutionBatch?,
+        turnHistory: [String] = [],
+        previousResponseID: String? = nil,
+        effort: ComputerUseTurnEffort = .standard
     ) {
         self.goal = goal
         self.goalState = goalState ?? ComputerUseGoalState(rawTranscript: goal)
@@ -891,6 +1060,9 @@ struct ComputerUseAgentProviderRequest: Equatable {
         self.appContext = appContext
         self.observation = observation
         self.previousActionResult = previousActionResult
+        self.turnHistory = turnHistory.suffix(12).map { String($0.prefix(240)) }
+        self.previousResponseID = previousResponseID?.nilIfBlank
+        self.effort = effort
     }
 
     func dictionaryValue(includeScreenshotData: Bool) -> [String: Any] {
@@ -901,6 +1073,7 @@ struct ComputerUseAgentProviderRequest: Equatable {
             "routine_prior": routinePrior ?? "",
             "turn_index": turnIndex,
             "max_turns": maxTurns,
+            "previous_turns": turnHistory,
             "initial_app": [
                 "name": appContext?.name ?? "",
                 "bundle_identifier": appContext?.bundleIdentifier ?? ""
@@ -908,6 +1081,25 @@ struct ComputerUseAgentProviderRequest: Equatable {
             "observation": observation.dictionaryValue(includeScreenshotData: includeScreenshotData),
             "previous_action_result": previousActionResult?.dictionaryValue() ?? [:]
         ]
+    }
+
+    /// Copy with a slimmer observation for retry attempts after provider
+    /// timeouts or payload-size failures.
+    func degraded(level: Int) -> ComputerUseAgentProviderRequest {
+        ComputerUseAgentProviderRequest(
+            goal: goal,
+            goalState: goalState,
+            commandWord: commandWord,
+            routinePrior: routinePrior,
+            turnIndex: turnIndex,
+            maxTurns: maxTurns,
+            appContext: appContext,
+            observation: observation.degraded(level: level),
+            previousActionResult: previousActionResult,
+            turnHistory: turnHistory,
+            previousResponseID: previousResponseID,
+            effort: effort
+        )
     }
 }
 
@@ -1014,6 +1206,21 @@ fileprivate final class ComputerUseLoopState {
     var lastObservation: ComputerUseObservation?
     var staleChromeTargetRecoveries = 0
     var routineTrace: [String] = []
+    var turnHistory: [String] = []
+    var providerResponseID: String?
+    var extraTurnsGranted = 0
+    var lastActionSignature: String?
+    var repeatedActionStreak = 0
+
+    var effectiveMaxTurns: Int {
+        min(configuration.hardMaxTurns, configuration.maxTurns + extraTurnsGranted)
+    }
+
+    func grantProgressTurnExtension() {
+        guard configuration.allowsDynamicTurnExtension else { return }
+        let ceiling = configuration.hardMaxTurns - configuration.maxTurns
+        extraTurnsGranted = min(ceiling, extraTurnsGranted + 1)
+    }
 
     init(input: ComputerUseAgentInput, configuration: ComputerUseLoopConfiguration) {
         self.input = input
@@ -1062,6 +1269,15 @@ final class ComputerUseAgentLoop {
         if let terminal = executionResult {
             return terminal
         }
+        state.turnHistory.append(Self.turnHistoryLine(
+            turn: state.turnIndex,
+            reason: "User approved high-risk actions",
+            actions: approval.actions,
+            result: state.previousActionResult
+        ))
+        if (state.previousActionResult?.completedActions ?? 0) > 0 {
+            state.grantProgressTurnExtension()
+        }
         state.turnIndex += 1
         return await continueLoop(state: state, eventHandler: eventHandler)
     }
@@ -1086,9 +1302,9 @@ final class ComputerUseAgentLoop {
                 return .blocked("Computer use timed out.")
             }
 
-            guard state.turnIndex < state.configuration.maxTurns else {
+            guard state.turnIndex < state.effectiveMaxTurns else {
                 return .blocked(
-                    "Stopped after \(state.configuration.maxTurns) turns.",
+                    "Stopped after \(state.effectiveMaxTurns) turns.",
                     outcome: .maxTurnsReached
                 )
             }
@@ -1177,16 +1393,24 @@ final class ComputerUseAgentLoop {
                 commandWord: state.input.commandWord,
                 routinePrior: state.input.routinePrior,
                 turnIndex: state.turnIndex,
-                maxTurns: state.configuration.maxTurns,
+                maxTurns: state.effectiveMaxTurns,
                 appContext: state.input.appContext,
                 observation: observation,
-                previousActionResult: state.previousActionResult
+                previousActionResult: state.previousActionResult,
+                turnHistory: state.turnHistory,
+                // Re-anchor the response chain every six turns: an unbounded
+                // previous_response_id chain re-carries every prior
+                // observation and screenshot server-side, which made late
+                // turns time out. turn_history preserves continuity across
+                // the reset.
+                previousResponseID: state.turnIndex % 6 == 0 ? nil : state.providerResponseID,
+                effort: Self.turnEffort(state: state, diff: diff)
             )
 
             eventHandler(.planning(turn: state.turnIndex, adapter: observationAdapter))
             let decision: ComputerUseAgentDecision
             do {
-                decision = try await provider.nextStep(for: request)
+                decision = try await requestDecisionWithRetry(request, state: state)
             } catch {
                 ComputerUseTraceStore.writeTurn(
                     traceID: state.traceID,
@@ -1196,6 +1420,7 @@ final class ComputerUseAgentLoop {
                 )
                 return .failed(error.localizedDescription)
             }
+            state.providerResponseID = decision.providerResponseID ?? state.providerResponseID
 
             ComputerUseTraceStore.writeTurn(
                 traceID: state.traceID,
@@ -1217,12 +1442,41 @@ final class ComputerUseAgentLoop {
             switch decision.kind {
             case .done:
                 state.routineTrace.append("Done: \(decision.summary.nilIfBlank ?? "Action complete")")
+                var displaySpec = decision.displaySpec
+                if displaySpec == nil,
+                   decision.resultKind == .answer || decision.resultKind == .artifact {
+                    let finalization = ComputerUseResultFinalizationRequest(
+                        goal: state.input.rawTranscript,
+                        summary: decision.summary,
+                        resultKind: decision.resultKind,
+                        resultTitle: decision.resultTitle,
+                        resultItems: decision.resultItems,
+                        appName: observation.appName ?? state.input.appContext?.name ?? "",
+                        observation: observation
+                    )
+                    do {
+                        displaySpec = try await provider.finalizeResult(for: finalization)
+                        ComputerUseTraceStore.writeTurn(
+                            traceID: state.traceID,
+                            turn: state.turnIndex,
+                            stage: "result_finalization",
+                            payload: ["produced_display_spec": displaySpec != nil]
+                        )
+                    } catch {
+                        ComputerUseTraceStore.writeTurn(
+                            traceID: state.traceID,
+                            turn: state.turnIndex,
+                            stage: "result_finalization",
+                            payload: ["error": error.localizedDescription]
+                        )
+                    }
+                }
                 let presentation = ResultPresentation.fromAgentDecision(
                     preferredKind: decision.resultKind,
                     title: decision.resultTitle,
                     summary: decision.summary,
                     items: decision.resultItems,
-                    displaySpec: decision.displaySpec,
+                    displaySpec: displaySpec,
                     goal: state.input.rawTranscript,
                     appName: observation.appName ?? state.input.appContext?.name
                 )
@@ -1237,9 +1491,12 @@ final class ComputerUseAgentLoop {
             case .askUser:
                 return .askUser(decision.question.nilIfBlank ?? decision.reason.nilIfBlank ?? "More information is needed.")
             case .actions:
+                let coordinateScale = observation.screenshot?.coordinateScale ?? 1
                 let actions = ComputerUseActionSequencer.targetedKeyPresses(
                     in: ComputerUseActionSequencer.executableActions(
-                        in: decision.actions.compactMap { $0.normalized() }
+                        in: decision.actions.compactMap {
+                            $0.normalized()?.scalingCoordinates(dividedBy: coordinateScale)
+                        }
                     )
                 )
                 guard !actions.isEmpty else {
@@ -1249,6 +1506,35 @@ final class ComputerUseAgentLoop {
                 guard state.actionCount + actions.count <= state.configuration.maxActionCount else {
                     return .blocked("Stopped after \(state.configuration.maxActionCount) actions.")
                 }
+
+                let signature = Self.actionSignature(actions)
+                if signature == state.lastActionSignature {
+                    state.repeatedActionStreak += 1
+                } else {
+                    state.repeatedActionStreak = 0
+                    state.lastActionSignature = signature
+                }
+                let repetitionLimit = Self.isObservationalOnly(actions) ? 3 : 2
+                if state.repeatedActionStreak >= repetitionLimit {
+                    ComputerUseTraceStore.writeTurn(
+                        traceID: state.traceID,
+                        turn: state.turnIndex,
+                        stage: "repetition_stop",
+                        payload: [
+                            "signature": signature,
+                            "streak": state.repeatedActionStreak + 1
+                        ]
+                    )
+                    return .failed(
+                        "Stopped: the agent repeated the same action \(state.repeatedActionStreak + 1) times without making progress."
+                    )
+                }
+                if state.repeatedActionStreak >= 1 {
+                    state.turnHistory.append(
+                        "WARNING: turn \(state.turnIndex + 1) repeats the previous turn's actions; a different approach is needed."
+                    )
+                }
+
                 state.routineTrace.append(
                     "Turn \(state.turnIndex + 1): \(actions.map(\.previewLine).joined(separator: "; "))"
                 )
@@ -1309,9 +1595,107 @@ final class ComputerUseAgentLoop {
                 if let terminal = executionResult {
                     return terminal
                 }
+                state.turnHistory.append(Self.turnHistoryLine(
+                    turn: state.turnIndex,
+                    reason: decision.reason,
+                    actions: actions,
+                    result: state.previousActionResult
+                ))
+                if (state.previousActionResult?.completedActions ?? 0) > 0 {
+                    state.grantProgressTurnExtension()
+                }
                 state.turnIndex += 1
             }
         }
+    }
+
+    private func requestDecisionWithRetry(
+        _ request: ComputerUseAgentProviderRequest,
+        state: ComputerUseLoopState
+    ) async throws -> ComputerUseAgentDecision {
+        let maxAttempts = 3
+        var lastError: Error?
+        for attempt in 0..<maxAttempts {
+            if Task.isCancelled { break }
+            if attempt > 0,
+               Date().timeIntervalSince(state.startedAt) > state.configuration.timeoutSeconds {
+                break
+            }
+            // Retries send a progressively slimmer observation so a turn that
+            // failed on payload size or latency has a real chance of landing.
+            let attemptRequest = attempt == 0 ? request : request.degraded(level: attempt)
+            do {
+                return try await provider.nextStep(for: attemptRequest)
+            } catch {
+                lastError = error
+                ComputerUseTraceStore.writeTurn(
+                    traceID: state.traceID,
+                    turn: state.turnIndex,
+                    stage: "provider_retry",
+                    payload: [
+                        "attempt": attempt + 1,
+                        "degradation_level": attempt,
+                        "error": error.localizedDescription
+                    ]
+                )
+                if attempt + 1 < maxAttempts {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 500_000_000)
+                }
+            }
+        }
+        throw lastError ?? CancellationError()
+    }
+
+    private static func turnEffort(
+        state: ComputerUseLoopState,
+        diff: ComputerUseObservationDiff
+    ) -> ComputerUseTurnEffort {
+        guard state.turnIndex > 0 else { return .standard }
+        if state.repeatedActionStreak > 0 { return .elevated }
+        if diff.modalAppeared { return .elevated }
+        if state.previousActionResult?.failedAction != nil { return .elevated }
+        if state.turnIndex + 2 >= state.effectiveMaxTurns { return .elevated }
+        return .routine
+    }
+
+    private static func actionSignature(_ actions: [ComputerUseAgentAction]) -> String {
+        actions.map { action in
+            [
+                action.normalizedAction,
+                String(action.elementID),
+                action.label,
+                action.text,
+                action.value,
+                action.key,
+                action.direction,
+                "\(Int(action.x)),\(Int(action.y))"
+            ].joined(separator: "|")
+        }
+        .joined(separator: ";")
+    }
+
+    private static func isObservationalOnly(_ actions: [ComputerUseAgentAction]) -> Bool {
+        actions.allSatisfy {
+            ["observe", "screenshot", "wait", "scroll"].contains($0.normalizedAction)
+        }
+    }
+
+    private static func turnHistoryLine(
+        turn: Int,
+        reason: String,
+        actions: [ComputerUseAgentAction],
+        result: ComputerUseActionExecutionBatch?
+    ) -> String {
+        var parts: [String] = ["Turn \(turn + 1):"]
+        if let reason = reason.nilIfBlank {
+            parts.append(String(reason.prefix(100)))
+            parts.append("|")
+        }
+        parts.append(actions.map(\.previewLine).joined(separator: "; "))
+        if let result {
+            parts.append("→ \(result.summary)")
+        }
+        return parts.joined(separator: " ")
     }
 
     private func execute(
@@ -1382,7 +1766,7 @@ final class ComputerUseAgentLoop {
                 payload: [
                     "executed_actions": executionActions.map { $0.dictionaryValue() },
                     "deferred_actions": deferredActions.map { $0.dictionaryValue() },
-                    "reason": "Native UI mutation boundary reached; re-observing before executing deferred actions."
+                    "reason": "UI mutation boundary reached; re-observing before executing deferred actions."
                 ]
             )
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -1394,9 +1778,10 @@ final class ComputerUseAgentLoop {
         _ actions: [ComputerUseAgentAction],
         observation: ComputerUseObservation
     ) -> [ComputerUseAgentAction] {
-        guard actions.count > 1,
-              ComputerUseBackendSelector.preferredBackend(for: observation) != .chromeDOM
-        else {
+        // Applies to Chrome DOM batches too: a click/select that mutates the
+        // page invalidates the stable ids captured for the rest of the batch,
+        // so execution stops at the mutation boundary and re-observes.
+        guard actions.count > 1 else {
             return actions
         }
 
@@ -1447,7 +1832,7 @@ final class ComputerUseAgentLoop {
         previousActionResult: ComputerUseActionExecutionBatch?,
         state: ComputerUseLoopState
     ) -> Bool {
-        guard state.staleChromeTargetRecoveries == 0,
+        guard state.staleChromeTargetRecoveries < 3,
               let webSemantics = observation.webSemantics,
               webSemantics.status == .connected,
               let failedResult = batch.results.first(where: { !$0.succeeded }),
@@ -1456,14 +1841,29 @@ final class ComputerUseAgentLoop {
                 failedResult.action,
                 webTargetIDs: Set(webSemantics.nodes.map(\.id))
               ),
-              previousActionResult?.results.contains(where: {
-                $0.succeeded && isPotentiallyMutatingWebAction($0.action)
-              }) == true
+              previousResultSupportsStaleRecovery(previousActionResult)
         else {
             return false
         }
 
         return isPotentiallyMutatingWebAction(failedResult.action)
+    }
+
+    private static func previousResultSupportsStaleRecovery(
+        _ previous: ComputerUseActionExecutionBatch?
+    ) -> Bool {
+        guard let previous else { return false }
+        if previous.results.contains(where: {
+            $0.succeeded && isPotentiallyMutatingWebAction($0.action)
+        }) {
+            return true
+        }
+        // Consecutive stale-target failures mean the page is still re-rendering
+        // between observation and execution; keep re-observing (bounded by the
+        // recovery cap and the repetition stop) instead of failing the run.
+        return previous.results.contains {
+            !$0.succeeded && isRecoverableDOMTargetFailureMessage($0.message)
+        }
     }
 
     private static func isRecoverableDOMTargetFailureMessage(_ message: String) -> Bool {

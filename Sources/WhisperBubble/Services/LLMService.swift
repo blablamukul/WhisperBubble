@@ -232,6 +232,31 @@ final class LLMService: @unchecked Sendable {
         }
     }
 
+    func finalizeComputerUseResult(_ request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec? {
+        switch settings.computerUseProvider {
+        case .azureOpenAI:
+            return try await AzureOpenAIRewriteClient(
+                config: codexConfig,
+                modelName: settings.azureComputerUseModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultAzureComputerUseModelName,
+                computerUseReasoningEffort: settings.azureComputerUseReasoningEffort
+            )
+            .finalizeComputerUseResult(request)
+        case .gemini:
+            return try await GeminiRewriteClient(
+                modelName: settings.geminiComputerUseModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultGeminiComputerUseModelName,
+                apiKey: settings.geminiAPIKey,
+                computerUseThinkingLevel: settings.geminiComputerUseThinkingLevel
+            )
+            .finalizeComputerUseResult(request)
+        }
+    }
+
     func extractComputerUseGoalState(_ request: ComputerUseGoalExtractionRequest) async throws -> ComputerUseGoalState {
         switch settings.provider {
         case .azureOpenAI:

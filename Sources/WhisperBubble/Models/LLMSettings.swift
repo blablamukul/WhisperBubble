@@ -42,6 +42,38 @@ enum OpenAIReasoningEffort: String, CaseIterable, Identifiable {
             "X-High"
         }
     }
+
+    /// One step down, for routine computer-use turns. Floors at `low`:
+    /// current computer-use models (gpt-5.5) reject `minimal`, and routine
+    /// turns should keep some reasoning anyway.
+    var lowered: OpenAIReasoningEffort {
+        switch self {
+        case .none, .minimal, .low:
+            self
+        case .medium:
+            .low
+        case .high:
+            .medium
+        case .xhigh:
+            .high
+        }
+    }
+
+    /// One step up, for recovery/verification computer-use turns.
+    var raised: OpenAIReasoningEffort {
+        switch self {
+        case .none:
+            .minimal
+        case .minimal:
+            .low
+        case .low:
+            .medium
+        case .medium:
+            .high
+        case .high, .xhigh:
+            self
+        }
+    }
 }
 
 enum GeminiThinkingLevel: String, CaseIterable, Identifiable {
@@ -62,6 +94,32 @@ enum GeminiThinkingLevel: String, CaseIterable, Identifiable {
             "Medium"
         case .high:
             "High"
+        }
+    }
+
+    /// One step down, for routine computer-use turns.
+    var lowered: GeminiThinkingLevel {
+        switch self {
+        case .minimal:
+            self
+        case .low:
+            .minimal
+        case .medium:
+            .low
+        case .high:
+            .medium
+        }
+    }
+
+    /// One step up, for recovery/verification computer-use turns.
+    var raised: GeminiThinkingLevel {
+        switch self {
+        case .minimal:
+            .low
+        case .low:
+            .medium
+        case .medium, .high:
+            .high
         }
     }
 }

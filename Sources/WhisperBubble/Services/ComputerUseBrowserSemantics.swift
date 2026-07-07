@@ -274,40 +274,79 @@ struct ComputerUseWebSemanticNode: Equatable {
     let actions: [ComputerUseWebActionAffordance]
 
     func dictionaryValue() -> [String: Any] {
-        [
+        // Compact provider-facing serialization. Empty fields, default-false
+        // state, default CSS, duplicated rect numbers, and DOM selector paths
+        // are omitted: the provider targets nodes by id, so selector paths and
+        // repeated empty fields were pure payload weight (a Google Flights
+        // observation previously serialized 238 nodes at ~1.1KB each).
+        var result: [String: Any] = [
             "id": id,
-            "stable_key": stableKey,
-            "role": role,
-            "tag": tag,
-            "type": type,
-            "accessible_name": accessibleName,
-            "label": label,
-            "placeholder": placeholder,
-            "title": title,
-            "alt": alt,
-            "text_preview": textPreview,
-            "value_preview": valuePreview,
-            "rect": rect?.dictionaryValue() ?? [:],
-            "css": [
-                "visibility": cssVisibility,
-                "display": cssDisplay,
-                "pointer_events": cssPointerEvents
-            ],
-            "state": [
-                "focused": isFocused,
-                "checked": isChecked,
-                "selected": isSelected,
-                "disabled": isDisabled,
-                "readonly": isReadOnly,
-                "required": isRequired
-            ],
-            "dom_path": domPath,
-            "iframe_path": iframePath,
-            "shadow_path": shadowPath,
-            "nearby_text": nearbyText,
-            "form_context": formContext,
-            "actions": actions.map(\.rawValue)
+            "role": role
         ]
+        if let tag = tag.nilIfBlank, tag != role {
+            result["tag"] = tag
+        }
+        if let type = type.nilIfBlank {
+            result["type"] = type
+        }
+        if let accessibleName = accessibleName.nilIfBlank {
+            result["accessible_name"] = accessibleName
+        }
+        if let label = label.nilIfBlank, label != accessibleName {
+            result["label"] = label
+        }
+        if let placeholder = placeholder.nilIfBlank, placeholder != accessibleName {
+            result["placeholder"] = placeholder
+        }
+        if let title = title.nilIfBlank, title != accessibleName {
+            result["title"] = title
+        }
+        if let alt = alt.nilIfBlank, alt != accessibleName {
+            result["alt"] = alt
+        }
+        if let textPreview = textPreview.nilIfBlank {
+            result["text_preview"] = textPreview
+        }
+        if let valuePreview = valuePreview.nilIfBlank {
+            result["value_preview"] = valuePreview
+        }
+        if let rect {
+            result["frame"] = rect.frameDescription
+        }
+
+        var state: [String] = []
+        if isFocused { state.append("focused") }
+        if isChecked { state.append("checked") }
+        if isSelected { state.append("selected") }
+        if isDisabled { state.append("disabled") }
+        if isReadOnly { state.append("readonly") }
+        if isRequired { state.append("required") }
+        if !state.isEmpty {
+            result["state"] = state
+        }
+
+        let hiddenByCSS = cssVisibility == "hidden"
+            || cssDisplay == "none"
+            || cssPointerEvents == "none"
+        if hiddenByCSS {
+            result["css_hidden"] = true
+        }
+        if let iframePath = iframePath.nilIfBlank {
+            result["iframe_path"] = iframePath
+        }
+        if let shadowPath = shadowPath.nilIfBlank {
+            result["shadow_path"] = shadowPath
+        }
+        if !nearbyText.isEmpty {
+            result["nearby_text"] = nearbyText
+        }
+        if !formContext.isEmpty {
+            result["form_context"] = formContext
+        }
+        if !actions.isEmpty {
+            result["actions"] = actions.map(\.rawValue)
+        }
+        return result
     }
 }
 
@@ -339,16 +378,72 @@ struct ComputerUseWebSemanticObservation: Equatable {
         status == .connected && nodes.contains { !$0.actions.isEmpty }
     }
 
+    /// Provider payload node budget. Actionable nodes and the active element
+    /// are kept first; context-only nodes fill the remainder.
+    static let providerNodeBudget = 150
+
     func dictionaryValue() -> [String: Any] {
         [
             "backend": ComputerUseSemanticBackend.chromeDOM.rawValue,
             "status": status.rawValue,
             "page": page.dictionaryValue(),
             "active_element_id": activeElementID ?? 0,
-            "nodes": nodes.map { $0.dictionaryValue() },
+            "nodes": prioritizedNodes(limit: Self.providerNodeBudget).map { $0.dictionaryValue() },
             "visible_text": visibleText,
             "page_content": pageContent?.dictionaryValue() ?? [:]
         ]
+    }
+
+    func prioritizedNodes(limit: Int) -> [ComputerUseWebSemanticNode] {
+        guard nodes.count > limit else { return nodes }
+        var selected: [ComputerUseWebSemanticNode] = []
+        var seenIDs = Set<Int>()
+
+        func take(_ node: ComputerUseWebSemanticNode) {
+            guard selected.count < limit, seenIDs.insert(node.id).inserted else { return }
+            selected.append(node)
+        }
+
+        for node in nodes where node.id == activeElementID || node.isFocused {
+            take(node)
+        }
+        for node in nodes where !node.actions.isEmpty {
+            take(node)
+        }
+        for node in nodes {
+            take(node)
+        }
+        // Preserve document order so hierarchy context stays readable.
+        let selectedIDs = seenIDs
+        return nodes.filter { selectedIDs.contains($0.id) }
+    }
+
+    /// Slimmer copy for provider retry attempts after timeouts or oversized
+    /// payload failures.
+    func degraded(
+        maxNodes: Int,
+        includePageContent: Bool,
+        actionableOnly: Bool
+    ) -> ComputerUseWebSemanticObservation {
+        let candidateNodes = actionableOnly
+            ? nodes.filter { !$0.actions.isEmpty || $0.isFocused || $0.id == activeElementID }
+            : nodes
+        let trimmed = ComputerUseWebSemanticObservation(
+            status: status,
+            page: page,
+            activeElementID: activeElementID,
+            nodes: candidateNodes,
+            visibleText: Array(visibleText.prefix(40)),
+            pageContent: includePageContent ? pageContent : nil
+        )
+        return ComputerUseWebSemanticObservation(
+            status: status,
+            page: page,
+            activeElementID: activeElementID,
+            nodes: trimmed.prioritizedNodes(limit: maxNodes),
+            visibleText: trimmed.visibleText,
+            pageContent: trimmed.pageContent
+        )
     }
 }
 
@@ -1043,5 +1138,12 @@ enum ComputerUseBrowserNavigationRewriter {
             return nil
         }
         return url
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let cleaned = trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 }

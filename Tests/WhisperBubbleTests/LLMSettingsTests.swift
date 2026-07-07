@@ -16,6 +16,25 @@ final class LLMSettingsTests: XCTestCase {
         XCTAssertFalse(GeminiThinkingLevel.allCases.contains { $0.rawValue == "xhigh" })
     }
 
+    func testComputerUseEffortSteppingNeverProducesUnsupportedMinimal() {
+        // gpt-5.5 rejects reasoning.effort "minimal"; routine-turn stepping
+        // must floor at low instead of stepping into it.
+        XCTAssertEqual(OpenAIReasoningEffort.low.lowered, .low)
+        XCTAssertEqual(OpenAIReasoningEffort.medium.lowered, .low)
+        XCTAssertEqual(OpenAIReasoningEffort.high.lowered, .medium)
+        XCTAssertEqual(OpenAIReasoningEffort.xhigh.lowered, .high)
+        XCTAssertEqual(OpenAIReasoningEffort.none.lowered, .none)
+
+        XCTAssertEqual(OpenAIReasoningEffort.low.raised, .medium)
+        XCTAssertEqual(OpenAIReasoningEffort.medium.raised, .high)
+        XCTAssertEqual(OpenAIReasoningEffort.xhigh.raised, .xhigh)
+
+        XCTAssertEqual(GeminiThinkingLevel.medium.lowered, .low)
+        XCTAssertEqual(GeminiThinkingLevel.medium.raised, .high)
+        XCTAssertEqual(GeminiThinkingLevel.minimal.lowered, .minimal)
+        XCTAssertEqual(GeminiThinkingLevel.high.raised, .high)
+    }
+
     func testHandsFreeSettingsAreClamped() {
         defer {
             DictationSettingsStore.saveHandsFreeSilenceDuration(2.5)

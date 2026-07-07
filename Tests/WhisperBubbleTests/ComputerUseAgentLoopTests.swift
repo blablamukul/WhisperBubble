@@ -64,12 +64,19 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(provider.requests.first?.routinePrior, "Successful trace:\nTurn 1: open standup")
     }
 
-    func testMaxTurnGuardStopsLoop() async {
+    func testMaxTurnGuardStopsLoopAtHardCapDespiteProgress() async {
         let observer = FakeComputerUseObserver(observations: [Self.observation()])
         let provider = FakeComputerUseProvider(decisions: [
             ComputerUseAgentDecision(
                 kind: .actions,
                 actions: [ComputerUseAgentAction(action: "click", elementID: 1, label: "Next")],
+                summary: "",
+                question: "",
+                reason: ""
+            ),
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [ComputerUseAgentAction(action: "click", elementID: 2, label: "Continue")],
                 summary: "",
                 question: "",
                 reason: ""
@@ -85,9 +92,270 @@ final class ComputerUseAgentLoopTests: XCTestCase {
 
         let result = await loop.start(input: Self.input()) { _ in }
 
+        // Progressing turns extend the soft budget (1) up to the hard cap (2).
+        XCTAssertEqual(result.outcome, .maxTurnsReached)
+        XCTAssertEqual(observer.captureCount, 2)
+        XCTAssertEqual(executor.executedActions.count, 2)
+    }
+
+    func testMaxTurnGuardWithoutDynamicExtensionStopsAtConfiguredTurns() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [ComputerUseAgentAction(action: "click", elementID: 1, label: "Next")],
+                summary: "",
+                question: "",
+                reason: ""
+            )
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(
+            provider: provider,
+            observer: observer,
+            executor: executor,
+            configuration: ComputerUseLoopConfiguration(
+                maxTurns: 1,
+                maxActionCount: 10,
+                timeoutSeconds: 30,
+                allowsDynamicTurnExtension: false
+            )
+        )
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
         XCTAssertEqual(result.outcome, .maxTurnsReached)
         XCTAssertEqual(observer.captureCount, 1)
         XCTAssertEqual(executor.executedActions.count, 1)
+    }
+
+    func testProviderRetryRecoversWithDegradedObservation() async {
+        let pageContent = ComputerUseWebPageContent(
+            title: "Fixture",
+            text: "Readable page content",
+            blockCount: 1,
+            characterCount: 21,
+            isTruncated: false,
+            source: "dom"
+        )
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://example.com"),
+            activeElementID: nil,
+            nodes: [Self.webButton(id: 10, accessibleName: "Search")],
+            visibleText: ["Search"],
+            pageContent: pageContent
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: webSemantics)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Recovered", question: "", reason: "")
+        ])
+        provider.pendingErrors = [
+            LLMServiceError.invalidResponse("The request timed out."),
+            LLMServiceError.invalidResponse("The request timed out.")
+        ]
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Recovered")
+        XCTAssertEqual(provider.requests.count, 3)
+        XCTAssertNotNil(provider.requests[0].observation.webSemantics?.pageContent)
+        XCTAssertNil(provider.requests[1].observation.webSemantics?.pageContent)
+        XCTAssertNil(provider.requests[2].observation.webSemantics?.pageContent)
+    }
+
+    func testRepeatedIdenticalActionTurnsStopTheLoop() async {
+        let repeatedDecision = ComputerUseAgentDecision(
+            kind: .actions,
+            actions: [ComputerUseAgentAction(action: "click", elementID: 1, label: "Next")],
+            summary: "",
+            question: "",
+            reason: ""
+        )
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            repeatedDecision,
+            repeatedDecision,
+            repeatedDecision,
+            repeatedDecision
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .failed)
+        XCTAssertTrue(result.summary.lowercased().contains("repeated"))
+        XCTAssertEqual(executor.executedActions.count, 2)
+    }
+
+    func testCoordinateActionsAreScaledFromScreenshotSpace() async {
+        let screenshot = ComputerUseScreenshot(
+            path: nil,
+            mimeType: "image/jpeg",
+            base64Data: nil,
+            width: 864,
+            height: 540,
+            coordinateScale: 0.5
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(screenshot: screenshot)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [
+                    ComputerUseAgentAction(action: "click", elementID: 0, label: "Result row", x: 200, y: 100)
+                ],
+                summary: "",
+                question: "",
+                reason: ""
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Clicked", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        let executed = executor.executedActions.first?.first
+        XCTAssertEqual(executed?.x, 400)
+        XCTAssertEqual(executed?.y, 200)
+    }
+
+    func testDoneAnswerRunsFinalizationAndUsesDisplaySpec() async throws {
+        let spec = try XCTUnwrap(ResultDisplaySpec.fromJSON([
+            "version": 2,
+            "surface": "result_card",
+            "title": "Cheapest flight",
+            "blocks": [
+                ["type": "text", "text": "IndiGo 6E-104, ₹4,321"]
+            ]
+        ]))
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .done,
+                actions: [],
+                summary: "Cheapest flight is IndiGo 6E-104 at ₹4,321",
+                question: "",
+                reason: "",
+                resultKind: .answer,
+                resultTitle: "Cheapest flight",
+                resultItems: [ResultItem(label: "IndiGo 6E-104", value: "₹4,321")]
+            )
+        ])
+        provider.finalizationResult = spec
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input("find the cheapest flight computer bubble")) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(provider.finalizationRequests.count, 1)
+        XCTAssertEqual(provider.finalizationRequests.first?.resultKind, .answer)
+        XCTAssertEqual(result.resultPresentation?.displaySpec, spec)
+    }
+
+    func testChromeDOMBatchSplitsAtMutationBoundary() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://www.google.com/travel/flights"),
+            activeElementID: nil,
+            nodes: [
+                Self.webButton(id: 680, accessibleName: "Trip type"),
+                Self.webNode(id: 679, accessibleName: "Where to?")
+            ],
+            visibleText: ["Trip type", "Where to?"]
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: webSemantics)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [
+                    ComputerUseAgentAction(action: "click", elementID: 680, label: "Trip type"),
+                    ComputerUseAgentAction(action: "type", elementID: 679, label: "Destination", text: "Delhi")
+                ],
+                summary: "",
+                question: "",
+                reason: ""
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Set", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.chromeInput("set one way to Delhi computer bubble")) { _ in }
+
+        // The DOM-mutating click must not drag the typed action into the same
+        // execution pass; the loop re-observes so ids can be re-resolved.
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(executor.executedActions.count, 1)
+        XCTAssertEqual(executor.executedActions.first?.map(\.action), ["click"])
+    }
+
+    func testResponseChainReanchorsEverySixTurns() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        var decisions: [ComputerUseAgentDecision] = []
+        for turn in 0..<8 {
+            decisions.append(ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [ComputerUseAgentAction(action: "click", elementID: turn + 1, label: "Step \(turn + 1)")],
+                summary: "",
+                question: "",
+                reason: ""
+            ))
+        }
+        decisions.append(ComputerUseAgentDecision(kind: .done, actions: [], summary: "Done", question: "", reason: ""))
+        let provider = FakeComputerUseProvider(decisions: decisions)
+        provider.autoResponseIDs = true
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(provider.requests.count, 9)
+        XCTAssertNil(provider.requests[0].previousResponseID)
+        XCTAssertEqual(provider.requests[1].previousResponseID, "resp-0")
+        XCTAssertEqual(provider.requests[5].previousResponseID, "resp-4")
+        // Turn 6 re-anchors so the server-side chain cannot grow unboundedly.
+        XCTAssertNil(provider.requests[6].previousResponseID)
+        XCTAssertEqual(provider.requests[7].previousResponseID, "resp-6")
+    }
+
+    func testTurnHistoryIsPassedToProvider() async {
+        let observer = FakeComputerUseObserver(observations: [Self.observation()])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(
+                kind: .actions,
+                actions: [ComputerUseAgentAction(action: "click", elementID: 1, label: "Next")],
+                summary: "",
+                question: "",
+                reason: "Open the menu"
+            ),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Done", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor()
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(input: Self.input()) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertTrue(provider.requests[0].turnHistory.isEmpty)
+        let historyLine = provider.requests[1].turnHistory.first ?? ""
+        XCTAssertTrue(historyLine.contains("Turn 1"))
+        XCTAssertTrue(historyLine.contains("Open the menu"))
+        XCTAssertTrue(historyLine.contains("Click"))
     }
 
     func testHighRiskActionPausesForApprovalAndCanResume() async throws {
@@ -1384,7 +1652,11 @@ final class ComputerUseAgentLoopTests: XCTestCase {
 @MainActor
 private final class FakeComputerUseProvider: ComputerUseAgentProvider {
     var decisions: [ComputerUseAgentDecision]
+    var pendingErrors: [Error] = []
+    var finalizationResult: ResultDisplaySpec?
+    var autoResponseIDs = false
     private(set) var requests: [ComputerUseAgentProviderRequest] = []
+    private(set) var finalizationRequests: [ComputerUseResultFinalizationRequest] = []
 
     init(decisions: [ComputerUseAgentDecision]) {
         self.decisions = decisions
@@ -1392,16 +1664,30 @@ private final class FakeComputerUseProvider: ComputerUseAgentProvider {
 
     func nextStep(for request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision {
         requests.append(request)
-        guard !decisions.isEmpty else {
-            return ComputerUseAgentDecision(
+        if !pendingErrors.isEmpty {
+            throw pendingErrors.removeFirst()
+        }
+        var decision: ComputerUseAgentDecision
+        if decisions.isEmpty {
+            decision = ComputerUseAgentDecision(
                 kind: .done,
                 actions: [],
                 summary: "Done",
                 question: "",
                 reason: ""
             )
+        } else {
+            decision = decisions.removeFirst()
         }
-        return decisions.removeFirst()
+        if autoResponseIDs {
+            decision.providerResponseID = "resp-\(requests.count - 1)"
+        }
+        return decision
+    }
+
+    func finalizeResult(for request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec? {
+        finalizationRequests.append(request)
+        return finalizationResult
     }
 }
 

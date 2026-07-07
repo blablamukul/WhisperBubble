@@ -779,7 +779,7 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             else {
                 return false
             }
-            if target.isSettable, setTextValue(action.primaryText, on: target.element) {
+            if !target.isInWebArea, target.isSettable, setTextValue(action.primaryText, on: target.element) {
                 return true
             }
             return await type(action.primaryText, into: target)
@@ -819,13 +819,28 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     private func type(_ value: String, into target: AccessibleComputerUseCandidate) async -> Bool {
-        if target.isSettable, setTextValue(value, on: target.element) {
+        // Web-rendered fields frequently accept the AX value write while the
+        // app's own state ignores or duplicates it (React-style inputs), so
+        // drive them like a user: focus, select-all, then paste-replace.
+        if !target.isInWebArea, target.isSettable, setTextValue(value, on: target.element) {
             return true
         }
 
         guard focus(target) || clickCenter(of: target) else { return false }
-        insert(value)
-        try? await Task.sleep(nanoseconds: 180_000_000)
+        if target.isInWebArea {
+            // Chromium-backed fields double-apply AX text writes (both the
+            // value change and the synthesized input event land, producing
+            // "happy birthdayhappy birthday"), so select-all + paste is the
+            // only write path that applies exactly once.
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            postCommandA()
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            _ = await pasteUsingPasteboard(value, submit: false, advanceField: false)
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        } else {
+            insert(value)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+        }
 
         guard canReadValue(from: target.element) else {
             return true
@@ -891,6 +906,14 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     private func pressOrClick(_ target: AccessibleComputerUseCandidate) -> Bool {
+        // Web-rendered targets (Electron apps such as Teams/Slack, browser AX
+        // trees) often accept AXPress and report success without dispatching a
+        // real DOM click. Use a genuine mouse click for those; keep semantic
+        // AXPress for native controls.
+        if target.isInWebArea, clickCenter(of: target) {
+            return true
+        }
+
         if target.actionNames.contains(kAXPressAction as String),
            AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {
             return true
@@ -2334,9 +2357,33 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
     }
 
     private func captureComputerUseScreenshot() -> ComputerUseScreenshot? {
-        guard let image = CGDisplayCreateImage(CGMainDisplayID()) else {
+        let displayID = CGMainDisplayID()
+        guard let capturedImage = CGDisplayCreateImage(displayID) else {
             return nil
         }
+
+        // Downscale the Retina capture to screen-point resolution (capped at
+        // 1728px on the longest side) so screenshot pixel coordinates match
+        // the screen-point space that coordinate actions execute in. Any
+        // residual scale is recorded so the loop can map provider coordinates
+        // back to points before execution.
+        let displayBounds = CGDisplayBounds(displayID)
+        var targetWidth = max(displayBounds.width, 1)
+        var targetHeight = max(displayBounds.height, 1)
+        let maxLongestSide: CGFloat = 1728
+        let longestSide = max(targetWidth, targetHeight)
+        if longestSide > maxLongestSide {
+            let shrink = maxLongestSide / longestSide
+            targetWidth *= shrink
+            targetHeight *= shrink
+        }
+        let coordinateScale = Double(targetWidth / max(displayBounds.width, 1))
+
+        let image = Self.downscaledImage(
+            capturedImage,
+            width: Int(targetWidth.rounded()),
+            height: Int(targetHeight.rounded())
+        ) ?? capturedImage
 
         let representation = NSBitmapImageRep(cgImage: image)
         let data = representation.representation(
@@ -2358,8 +2405,32 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             mimeType: mimeType,
             base64Data: base64Data,
             width: image.width,
-            height: image.height
+            height: image.height,
+            coordinateScale: coordinateScale
         )
+    }
+
+    private static func downscaledImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0,
+              width < image.width || height < image.height
+        else {
+            return image
+        }
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            return nil
+        }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 }
 

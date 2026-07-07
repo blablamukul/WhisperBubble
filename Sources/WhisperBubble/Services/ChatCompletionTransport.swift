@@ -46,7 +46,7 @@ struct AzureChatCompletionTransport: ChatCompletionTransport {
         let endpoint = config.baseURL.appendingPathComponent("chat/completions")
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = 20
+        urlRequest.timeoutInterval = LLMRetryPolicy.timeoutInterval(operation: operation, default: 20)
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         if let apiKey = config.apiKey, !apiKey.isEmpty {
@@ -95,7 +95,7 @@ struct GeminiChatCompletionTransport: ChatCompletionTransport {
 
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = 20
+        urlRequest.timeoutInterval = LLMRetryPolicy.timeoutInterval(operation: operation, default: 20)
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
         return ChatCompletionTransportRequest(
@@ -204,6 +204,20 @@ func geminiAPIKey(configuredAPIKey: String) -> String? {
 enum LLMRetryPolicy {
     static func maxAttempts(operation: String) -> Int {
         operation == "computer_use_agent" ? 1 : 2
+    }
+
+    /// Computer-use turns carry large observations plus a screenshot and run
+    /// with visible reasoning effort; they need far more headroom than the
+    /// short dictation-oriented calls.
+    static func timeoutInterval(operation: String, default defaultInterval: TimeInterval) -> TimeInterval {
+        switch operation {
+        case "computer_use_agent":
+            120
+        case "computer_use", "computer_use_result_finalization":
+            60
+        default:
+            defaultInterval
+        }
     }
 
     static func shouldRetryStatus(_ status: Int) -> Bool {

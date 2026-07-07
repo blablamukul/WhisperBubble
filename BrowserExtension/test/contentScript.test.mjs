@@ -342,6 +342,37 @@ test("collectDOMSnapshot extracts labels, form context, stable keys, and filters
   assert.equal(adapter.findTarget({ stable_key: "input:fullName" }), nameInput);
 });
 
+test("findTarget falls back to accessible name when the stable key was regenerated", async () => {
+  const document = new FakeDocument();
+  const destination = new FakeElement("input", { id: "c99", placeholder: "Where to?" });
+  document.body.append(destination);
+  const adapter = await loadAdapter(document);
+
+  // The page re-rendered and regenerated the element id (Google Flights does
+  // this on every form state change), so the recorded stable key no longer
+  // matches anything. The accessible-name fallback must find the fresh
+  // instance instead of reporting "DOM target not found".
+  const found = adapter.findTarget({
+    stable_key: "input:c42",
+    dom_path: "div:nth-of-type(9) > input:nth-of-type(1)",
+    label: "Where to"
+  });
+
+  assert.equal(found, destination);
+});
+
+test("findTarget accessible-name fallback ignores hidden duplicates", async () => {
+  const document = new FakeDocument();
+  const hidden = new FakeElement("input", { placeholder: "Where to?" }, { display: "none" });
+  document.body.append(hidden);
+  const adapter = await loadAdapter(document);
+
+  assert.equal(
+    adapter.findTarget({ stable_key: "input:gone", label: "Where to" }),
+    null
+  );
+});
+
 test("collectDOMSnapshot prioritizes visible dialog fields over earlier page noise", async () => {
   const document = new FakeDocument();
   for (let index = 0; index < 260; index += 1) {
