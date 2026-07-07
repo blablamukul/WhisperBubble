@@ -16,6 +16,37 @@ enum LLMProviderKind: String, CaseIterable, Identifiable {
     }
 }
 
+/// Provider selection for the computer-use agent only. Anthropic is a
+/// computer-use-only provider: it never participates in dictation/rewrite
+/// routing, so it lives in a separate enum instead of LLMProviderKind.
+enum ComputerUseProviderKind: String, CaseIterable, Identifiable {
+    case azureOpenAI
+    case gemini
+    case anthropic
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .azureOpenAI:
+            "Azure"
+        case .gemini:
+            "Gemini"
+        case .anthropic:
+            "Claude"
+        }
+    }
+
+    init(_ provider: LLMProviderKind) {
+        switch provider {
+        case .azureOpenAI:
+            self = .azureOpenAI
+        case .gemini:
+            self = .gemini
+        }
+    }
+}
+
 enum OpenAIReasoningEffort: String, CaseIterable, Identifiable {
     case none
     case minimal
@@ -128,21 +159,58 @@ struct LLMSettings: Equatable {
     var provider: LLMProviderKind
     var azureModelName: String
     var geminiModelName: String
-    var computerUseProvider: LLMProviderKind
+    var computerUseProvider: ComputerUseProviderKind
     var azureComputerUseModelName: String
     var geminiComputerUseModelName: String
+    var anthropicComputerUseModelName: String
     var azureComputerUseReasoningEffort: OpenAIReasoningEffort
     var geminiComputerUseThinkingLevel: GeminiThinkingLevel
     var computerUseFullAccess: Bool
+    /// When true, providers with a trained computer-use tool interface use it
+    /// instead of the generic JSON decision contract.
+    var computerUseNativeTools: Bool
     var geminiAPIKey: String
+    var anthropicAPIKey: String
+
+    init(
+        provider: LLMProviderKind,
+        azureModelName: String,
+        geminiModelName: String,
+        computerUseProvider: ComputerUseProviderKind,
+        azureComputerUseModelName: String,
+        geminiComputerUseModelName: String,
+        anthropicComputerUseModelName: String = LLMSettings.defaultAnthropicComputerUseModelName,
+        azureComputerUseReasoningEffort: OpenAIReasoningEffort,
+        geminiComputerUseThinkingLevel: GeminiThinkingLevel,
+        computerUseFullAccess: Bool,
+        computerUseNativeTools: Bool = LLMSettings.defaultComputerUseNativeTools,
+        geminiAPIKey: String,
+        anthropicAPIKey: String = ""
+    ) {
+        self.provider = provider
+        self.azureModelName = azureModelName
+        self.geminiModelName = geminiModelName
+        self.computerUseProvider = computerUseProvider
+        self.azureComputerUseModelName = azureComputerUseModelName
+        self.geminiComputerUseModelName = geminiComputerUseModelName
+        self.anthropicComputerUseModelName = anthropicComputerUseModelName
+        self.azureComputerUseReasoningEffort = azureComputerUseReasoningEffort
+        self.geminiComputerUseThinkingLevel = geminiComputerUseThinkingLevel
+        self.computerUseFullAccess = computerUseFullAccess
+        self.computerUseNativeTools = computerUseNativeTools
+        self.geminiAPIKey = geminiAPIKey
+        self.anthropicAPIKey = anthropicAPIKey
+    }
 
     static let defaultAzureModelName = "gpt-5.4-nano"
     static let defaultGeminiModelName = "gemini-3.1-flash-lite"
     static let defaultAzureComputerUseModelName = "gpt-5.5"
     static let defaultGeminiComputerUseModelName = "gemini-3.5-flash"
+    static let defaultAnthropicComputerUseModelName = "claude-sonnet-5"
     static let defaultAzureComputerUseReasoningEffort: OpenAIReasoningEffort = .medium
     static let defaultGeminiComputerUseThinkingLevel: GeminiThinkingLevel = .medium
     static let defaultComputerUseFullAccess = false
+    static let defaultComputerUseNativeTools = true
 }
 
 enum LLMSettingsStore {
@@ -155,7 +223,10 @@ enum LLMSettingsStore {
     private static let azureComputerUseReasoningEffortKey = "WhisperBubble.llm.computerUse.azureReasoningEffort"
     private static let geminiComputerUseThinkingLevelKey = "WhisperBubble.llm.computerUse.geminiThinkingLevel"
     private static let computerUseFullAccessKey = "WhisperBubble.llm.computerUse.fullAccess"
+    private static let anthropicComputerUseModelKey = "WhisperBubble.llm.computerUse.anthropicModel"
+    private static let computerUseNativeToolsKey = "WhisperBubble.llm.computerUse.nativeTools"
     private static let geminiAPIKeyAccount = "gemini-api-key"
+    private static let anthropicAPIKeyAccount = "anthropic-api-key"
 
     static func load() -> LLMSettings {
         let defaults = UserDefaults.standard
@@ -167,9 +238,12 @@ enum LLMSettingsStore {
         let geminiModel = defaults.string(forKey: geminiModelKey)
             .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
             ?? LLMSettings.defaultGeminiModelName
+        // Stored values predating ComputerUseProviderKind share LLMProviderKind
+        // raw values, so old defaults decode unchanged.
         let computerUseProviderValue = defaults.string(forKey: computerUseProviderKey)
             ?? provider.rawValue
-        let computerUseProvider = LLMProviderKind(rawValue: computerUseProviderValue) ?? provider
+        let computerUseProvider = ComputerUseProviderKind(rawValue: computerUseProviderValue)
+            ?? ComputerUseProviderKind(provider)
         let azureComputerUseModel = defaults.string(forKey: azureComputerUseModelKey)
             .flatMap { sanitizedAzureComputerUseModel($0) }
             ?? LLMSettings.defaultAzureComputerUseModelName
@@ -185,6 +259,12 @@ enum LLMSettingsStore {
         let computerUseFullAccess = defaults.object(forKey: computerUseFullAccessKey) == nil
             ? LLMSettings.defaultComputerUseFullAccess
             : defaults.bool(forKey: computerUseFullAccessKey)
+        let anthropicComputerUseModel = defaults.string(forKey: anthropicComputerUseModelKey)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+            ?? LLMSettings.defaultAnthropicComputerUseModelName
+        let computerUseNativeTools = defaults.object(forKey: computerUseNativeToolsKey) == nil
+            ? LLMSettings.defaultComputerUseNativeTools
+            : defaults.bool(forKey: computerUseNativeToolsKey)
 
         return LLMSettings(
             provider: provider,
@@ -193,10 +273,13 @@ enum LLMSettingsStore {
             computerUseProvider: computerUseProvider,
             azureComputerUseModelName: azureComputerUseModel,
             geminiComputerUseModelName: geminiComputerUseModel,
+            anthropicComputerUseModelName: anthropicComputerUseModel,
             azureComputerUseReasoningEffort: azureReasoningEffort,
             geminiComputerUseThinkingLevel: geminiThinkingLevel,
             computerUseFullAccess: computerUseFullAccess,
-            geminiAPIKey: KeychainSecretStore.string(for: geminiAPIKeyAccount)
+            computerUseNativeTools: computerUseNativeTools,
+            geminiAPIKey: KeychainSecretStore.string(for: geminiAPIKeyAccount),
+            anthropicAPIKey: KeychainSecretStore.string(for: anthropicAPIKeyAccount)
         )
     }
 
@@ -219,7 +302,16 @@ enum LLMSettingsStore {
         defaults.set(settings.azureComputerUseReasoningEffort.rawValue, forKey: azureComputerUseReasoningEffortKey)
         defaults.set(settings.geminiComputerUseThinkingLevel.rawValue, forKey: geminiComputerUseThinkingLevelKey)
         defaults.set(settings.computerUseFullAccess, forKey: computerUseFullAccessKey)
+        defaults.set(
+            settings.anthropicComputerUseModelName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .nilIfEmpty
+                ?? LLMSettings.defaultAnthropicComputerUseModelName,
+            forKey: anthropicComputerUseModelKey
+        )
+        defaults.set(settings.computerUseNativeTools, forKey: computerUseNativeToolsKey)
         KeychainSecretStore.setString(settings.geminiAPIKey, for: geminiAPIKeyAccount)
+        KeychainSecretStore.setString(settings.anthropicAPIKey, for: anthropicAPIKeyAccount)
     }
 
     private static func sanitizedAzureComputerUseModel(_ value: String) -> String? {

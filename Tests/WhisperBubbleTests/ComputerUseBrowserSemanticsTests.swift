@@ -538,6 +538,94 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
     }
 
     @MainActor
+    func testBrowserAwareBackendExecutesScreenGroundedCoordinateActionsInChromeWorkflow() async {
+        // Native computer-use tool models act via screenshot coordinates;
+        // those must execute through real mouse events even in a Chrome DOM
+        // workflow, because they cannot reference a stale Chrome AX id.
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 42, accessibleName: "Search")],
+            visibleText: ["Search"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let coordinateClick = ComputerUseAgentAction(action: "click", x: 512, y: 300)
+        let browser = FakeBrowserBackend(executionResults: [])
+        let accessibility = FakeAccessibilityBackend(
+            observation: observation,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: coordinateClick, succeeded: true, message: "OK")
+            ]
+        )
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([coordinateClick], observation: observation)
+
+        XCTAssertEqual(accessibility.executedActions, [[coordinateClick]])
+        XCTAssertTrue(browser.executedActions.isEmpty)
+        XCTAssertEqual(batch.results.map(\.succeeded), [true])
+    }
+
+    @MainActor
+    func testBrowserAwareBackendStillBlocksAXTargetedActionsInChromeWorkflow() async {
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 42, accessibleName: "Search")],
+            visibleText: ["Search"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        // Element id 1 is a Chrome AX toolbar control, not a DOM node.
+        let axClick = ComputerUseAgentAction(action: "click", elementID: 1)
+        let browser = FakeBrowserBackend(executionResults: [])
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([axClick], observation: observation)
+
+        XCTAssertTrue(accessibility.executedActions.isEmpty)
+        XCTAssertEqual(batch.results.map(\.succeeded), [false])
+        XCTAssertTrue(batch.results[0].message.contains("AX action blocked"))
+    }
+
+    @MainActor
+    func testBrowserAwareBackendReportsUnknownElementIDAsRecoverableStaleTarget() async {
+        // Azure-DevOps-style re-renders issue fresh ids each observation; an
+        // id remembered from an earlier turn must fail in the stale-target
+        // vocabulary so the loop re-observes instead of ending the run.
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(),
+            activeElementID: nil,
+            nodes: [Self.webNode(id: 42, accessibleName: "Search")],
+            visibleText: ["Search"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let staleClick = ComputerUseAgentAction(action: "click", elementID: 1586, label: "Save")
+        let browser = FakeBrowserBackend(executionResults: [])
+        let accessibility = FakeAccessibilityBackend(observation: observation, executionResults: [])
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([staleClick], observation: observation)
+
+        XCTAssertEqual(batch.results.map(\.succeeded), [false])
+        let message = batch.results[0].message.lowercased()
+        XCTAssertTrue(message.contains("dom target not found"))
+        XCTAssertTrue(message.contains("ax fallback blocked"))
+    }
+
+    @MainActor
     func testBrowserAwareBackendDoesNotFallbackWhenDOMActionSucceeds() async {
         let webSemantics = ComputerUseWebSemanticObservation(
             status: .connected,
@@ -882,6 +970,75 @@ final class ComputerUseBrowserSemanticsTests: XCTestCase {
         XCTAssertEqual(browser.executedActions, [[action]])
         XCTAssertTrue(accessibility.executedActions.isEmpty)
         XCTAssertEqual(batch.results.first?.succeeded, true)
+    }
+
+    @MainActor
+    func testBrowserAwareBackendRoutesPressKeyNativelyWhileSuggestionListboxIsOpen() async {
+        // FluentUI-style identity pickers ignore synthetic commit events;
+        // while a suggestion listbox is open, key presses must be real CG key
+        // events so the highlighted suggestion actually commits.
+        let comboboxNode = Self.webNode(id: 1852, accessibleName: "Assigned To")
+        let listboxNode = ComputerUseWebSemanticNode(
+            id: 2071,
+            stableKey: "div:Samay suggestions",
+            role: "listbox",
+            tag: "div",
+            type: "",
+            accessibleName: "Samay Madhusudan",
+            label: "",
+            placeholder: "",
+            title: "",
+            alt: "",
+            textPreview: "Samay Madhusudan",
+            valuePreview: "",
+            rect: nil,
+            cssVisibility: "visible",
+            cssDisplay: "block",
+            cssPointerEvents: "auto",
+            isFocused: false,
+            isChecked: false,
+            isSelected: false,
+            isDisabled: false,
+            isReadOnly: false,
+            isRequired: false,
+            domPath: "body div.suggestions",
+            iframePath: "",
+            shadowPath: "",
+            nearbyText: [],
+            formContext: [],
+            actions: [.focus, .select, .pressKey]
+        )
+        let webSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.page(url: "https://dev.azure.com/example/_workitems/edit/1"),
+            activeElementID: 1852,
+            nodes: [comboboxNode, listboxNode],
+            visibleText: ["Assigned To"]
+        )
+        let observation = Self.observation(webSemantics: webSemantics)
+        let commitKey = ComputerUseAgentAction(
+            action: "press_key",
+            elementID: 1852,
+            label: "Assigned To",
+            key: "return"
+        )
+        let browser = FakeBrowserBackend(webObservation: webSemantics, executionResults: [])
+        let accessibility = FakeAccessibilityBackend(
+            observation: observation,
+            executionResults: [
+                ComputerUseActionExecutionResult(action: commitKey, succeeded: true, message: "OK")
+            ]
+        )
+        let backend = ComputerUseBrowserAwareBackend(
+            accessibilityBackend: accessibility,
+            browserBackend: browser
+        )
+
+        let batch = await backend.executeComputerUseActions([commitKey], observation: observation)
+
+        XCTAssertEqual(accessibility.executedActions, [[commitKey]])
+        XCTAssertTrue(browser.executedActions.isEmpty)
+        XCTAssertEqual(batch.results.map(\.succeeded), [true])
     }
 
     @MainActor

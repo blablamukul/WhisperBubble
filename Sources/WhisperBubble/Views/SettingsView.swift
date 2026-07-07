@@ -328,7 +328,7 @@ struct SettingsView: View {
                     get: { model.llmSettings.computerUseProvider },
                     set: { model.setComputerUseProvider($0) }
                 )) {
-                    ForEach(LLMProviderKind.allCases) { provider in
+                    ForEach(ComputerUseProviderKind.allCases) { provider in
                         Text(provider.label).tag(provider)
                     }
                 }
@@ -347,7 +347,25 @@ struct SettingsView: View {
                         set: { model.setGeminiComputerUseModelName($0) }
                     )
                 )
+                modelField(
+                    "Claude Model",
+                    value: Binding(
+                        get: { model.llmSettings.anthropicComputerUseModelName },
+                        set: { model.setAnthropicComputerUseModelName($0) }
+                    )
+                )
+                apiKeyField(
+                    "Claude API Key",
+                    value: Binding(
+                        get: { model.llmSettings.anthropicAPIKey },
+                        set: { model.setAnthropicAPIKey($0) }
+                    )
+                )
                 computerUseThinkingControl
+                Toggle("Native Computer-Use Tools", isOn: Binding(
+                    get: { model.llmSettings.computerUseNativeTools },
+                    set: { model.setComputerUseNativeTools($0) }
+                ))
                 Toggle("Full Access", isOn: Binding(
                     get: { model.llmSettings.computerUseFullAccess },
                     set: { model.setComputerUseFullAccess($0) }
@@ -531,6 +549,8 @@ struct SettingsView: View {
                     Text(level.label).tag(level)
                 }
             }
+        case .anthropic:
+            EmptyView()
         }
     }
 

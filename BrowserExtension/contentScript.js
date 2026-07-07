@@ -389,7 +389,12 @@ async function executeDOMAction(action) {
 
 function activateElement(element, clickCount = 1) {
   scrollElementToActionPoint(element);
-  focusElementForActivation(element);
+  // Autocomplete suggestion options must not steal focus from their input:
+  // identity/people pickers commit relative to the focused field, and a
+  // focus() on the option blurs it before the click sequence lands.
+  if (!isSuggestionLikeTarget(element)) {
+    focusElementForActivation(element);
+  }
 
   for (let index = 0; index < clickCount; index += 1) {
     const detail = index + 1;
@@ -404,6 +409,18 @@ function activateElement(element, clickCount = 1) {
   if (clickCount > 1) {
     dispatchMouseLikeEvent(element, "dblclick", actionPointForElement(element), clickCount);
   }
+}
+
+function isSuggestionLikeTarget(element) {
+  if (!element || typeof element.getAttribute !== "function") {
+    return false;
+  }
+  const role = (element.getAttribute("role") || "").toLowerCase();
+  if (["option", "menuitem", "menuitemcheckbox", "menuitemradio"].includes(role)) {
+    return true;
+  }
+  return typeof element.closest === "function"
+    && Boolean(element.closest('[role="listbox"], [role="menu"]'));
 }
 
 function scrollElementToActionPoint(element) {

@@ -181,7 +181,24 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
         if let tabID {
             Task { [weak self] in
                 await self?.endBrowserVisualSession(tabID: tabID)
+                // Hand the tab back: the extension drops its ownership claim
+                // and removes the tab from the owned tab group. Without this,
+                // finished or failed runs left tabs claimed forever.
+                await self?.releaseClaimedTab(tabID: tabID)
             }
+        }
+    }
+
+    private func releaseClaimedTab(tabID: Int) async {
+        do {
+            _ = try await sendRaw([
+                "id": UUID().uuidString,
+                "type": ComputerUseBrowserNativeMessageKind.releaseTab.rawValue,
+                "tab_id": tabID,
+                "full_access": fullAccessProvider()
+            ], timeoutNanoseconds: 2_000_000_000)
+        } catch {
+            browserBridgeLogger.error("Browser tab release failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -479,6 +496,24 @@ final class ComputerUseBrowserBridge: BrowserSemanticObserving, BrowserActionExe
                     return
                 }
             }
+        }
+    }
+
+    /// Polls the automation tab until its URL and title hold steady across
+    /// consecutive samples (page has stopped navigating/re-titling), or
+    /// `maxWait` elapses. Breaks out early when the host stops answering so a
+    /// dead adapter cannot stall the loop.
+    func waitForBrowserPageToSettle(maxWait: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(max(0.1, maxWait))
+        var previous: String?
+        while Date() < deadline {
+            guard let page = ((try? await activeTabPage()) ?? nil) else { return }
+            let current = "\(page.url)|\(page.title)"
+            if let previous, previous == current {
+                return
+            }
+            previous = current
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
     }
 

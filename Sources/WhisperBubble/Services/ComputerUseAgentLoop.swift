@@ -13,6 +13,17 @@ protocol ComputerUseObserving: AnyObject {
         idRegistry: ComputerUseElementIDRegistry,
         previousActionResult: ComputerUseActionExecutionBatch?
     ) async -> ComputerUseObservation
+
+    /// Waits until the UI stops mutating (or `maxWait` elapses) before the
+    /// next observation. Backends with a real settle signal override this;
+    /// the default is a short fixed pause.
+    func waitForComputerUseUIToSettle(maxWait: TimeInterval) async
+}
+
+extension ComputerUseObserving {
+    func waitForComputerUseUIToSettle(maxWait: TimeInterval) async {
+        try? await Task.sleep(nanoseconds: UInt64(min(maxWait, 0.3) * 1_000_000_000))
+    }
 }
 
 @MainActor
@@ -1749,7 +1760,7 @@ final class ComputerUseAgentLoop {
                         "reason": "DOM target disappeared after a recent Chrome DOM mutation; re-observing without AX fallback."
                     ]
                 )
-                try? await Task.sleep(nanoseconds: 450_000_000)
+                await observer?.waitForComputerUseUIToSettle(maxWait: 1.5)
                 return nil
             }
             return .failed("Could not complete: \(failedAction.previewLine)")
@@ -1769,7 +1780,7 @@ final class ComputerUseAgentLoop {
                     "reason": "UI mutation boundary reached; re-observing before executing deferred actions."
                 ]
             )
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            await observer?.waitForComputerUseUIToSettle(maxWait: 1.0)
         }
         return nil
     }
@@ -1837,12 +1848,24 @@ final class ComputerUseAgentLoop {
               webSemantics.status == .connected,
               let failedResult = batch.results.first(where: { !$0.succeeded }),
               isRecoverableDOMTargetFailureMessage(failedResult.message),
-              ComputerUseBrowserActionRouter.usesBrowser(
-                failedResult.action,
-                webTargetIDs: Set(webSemantics.nodes.map(\.id))
-              ),
               previousResultSupportsStaleRecovery(previousActionResult)
         else {
+            return false
+        }
+
+        // Either the action targeted a known DOM node that vanished between
+        // observation and execution, or it referenced an element id the
+        // current observation no longer knows at all (the page re-rendered
+        // and the registry issued fresh ids). Both mean "re-observe", not
+        // "fail the run".
+        let webTargetIDs = Set(webSemantics.nodes.map(\.id))
+        let targetsBrowser = ComputerUseBrowserActionRouter.usesBrowser(
+            failedResult.action,
+            webTargetIDs: webTargetIDs
+        )
+        let referencesUnknownElement = failedResult.action.elementID > 0
+            && !webTargetIDs.contains(failedResult.action.elementID)
+        guard targetsBrowser || referencesUnknownElement else {
             return false
         }
 

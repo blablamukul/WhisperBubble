@@ -879,6 +879,59 @@ final class ComputerUseAgentLoopTests: XCTestCase {
         XCTAssertEqual(provider.requests.last?.previousActionResult?.failedAction, taskAction)
     }
 
+    func testChromeUnknownStaleElementIDFailureReobservesInsteadOfFailingRun() async {
+        // Reproduces the Azure DevOps run where the page re-rendered after
+        // Save, the registry issued fresh ids, and the provider clicked a
+        // Save id remembered from the previous turn. The unknown-id failure
+        // must trigger a re-observe, not end the run.
+        let fillAction = ComputerUseAgentAction(action: "set_value", elementID: 1836, label: "Assigned To", text: "SAMAY")
+        let staleSaveAction = ComputerUseAgentAction(action: "click", elementID: 1586, label: "Save")
+        let freshSaveAction = ComputerUseAgentAction(action: "click", elementID: 1990, label: "Save")
+        let formSemantics = ComputerUseWebSemanticObservation(
+            status: .connected,
+            page: Self.webPage(url: "https://dev.azure.com/example/_workitems"),
+            activeElementID: 1836,
+            nodes: [
+                Self.webNode(id: 1836, accessibleName: "Assigned To"),
+                Self.webButton(id: 1990, accessibleName: "Save")
+            ],
+            visibleText: ["a test story", "Assigned To", "Save"]
+        )
+        let observer = FakeComputerUseObserver(observations: [
+            Self.observation(webSemantics: formSemantics)
+        ])
+        let provider = FakeComputerUseProvider(decisions: [
+            ComputerUseAgentDecision(kind: .actions, actions: [fillAction], summary: "", question: "", reason: "Set assignee"),
+            ComputerUseAgentDecision(kind: .actions, actions: [staleSaveAction], summary: "", question: "", reason: "Save the story"),
+            ComputerUseAgentDecision(kind: .actions, actions: [freshSaveAction], summary: "", question: "", reason: "Save with current id"),
+            ComputerUseAgentDecision(kind: .done, actions: [], summary: "Story saved", question: "", reason: "")
+        ])
+        let executor = FakeComputerUseExecutor(batches: [
+            ComputerUseActionExecutionBatch(results: [
+                ComputerUseActionExecutionResult(action: fillAction, succeeded: true, message: "OK")
+            ]),
+            ComputerUseActionExecutionBatch(results: [
+                ComputerUseActionExecutionResult(
+                    action: staleSaveAction,
+                    succeeded: false,
+                    message: "Chrome DOM target not found for element 1586; AX fallback blocked for Chrome adapter workflow."
+                )
+            ]),
+            ComputerUseActionExecutionBatch(results: [
+                ComputerUseActionExecutionResult(action: freshSaveAction, succeeded: true, message: "OK")
+            ])
+        ])
+        let loop = ComputerUseAgentLoop(provider: provider, observer: observer, executor: executor)
+
+        let result = await loop.start(
+            input: Self.chromeInput("create a user story named a test story agent bubble")
+        ) { _ in }
+
+        XCTAssertEqual(result.outcome, .done)
+        XCTAssertEqual(result.summary, "Story saved")
+        XCTAssertEqual(executor.executedActions, [[fillAction], [staleSaveAction], [freshSaveAction]])
+    }
+
     func testLoopBlocksWhisperBubbleSelfControlBeforeProviderRequest() async {
         let observer = FakeComputerUseObserver(observations: [Self.whisperBubbleObservation()])
         let provider = FakeComputerUseProvider(decisions: [

@@ -65,7 +65,10 @@ The current scaffold lives in `BrowserExtension/`:
 - `background.js` connects to `com.mukul.whisperbubble.chrome_host`, lists tabs,
   creates tabs, claims existing tabs, creates the WhisperBubble tab group,
   observes tabs across available frames, and forwards DOM actions back to the
-  matching frame when a semantic node has frame context;
+  matching frame when a semantic node has frame context. When an automation
+  session ends (done, failed, blocked, or cancelled), the bridge sends
+  `release_tab`: the extension drops its ownership claim and removes the tab
+  from the owned tab group so tabs are not left claimed between runs;
 - `contentScript.js` collects generic DOM snapshots and executes generic DOM
   actions by stable key;
 - `native-host/com.mukul.whisperbubble.chrome_host.json` is the install-time

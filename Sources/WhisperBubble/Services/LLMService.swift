@@ -184,6 +184,10 @@ final class LLMService: @unchecked Sendable {
 
     func planComputerUse(_ request: ComputerUseRequest) async throws -> ComputerUsePlan {
         switch settings.computerUseProvider {
+        case .anthropic:
+            throw LLMServiceError.invalidConfiguration(
+                "Claude computer use runs through the agent loop; legacy plan mode is unsupported."
+            )
         case .azureOpenAI:
             return try await AzureOpenAIRewriteClient(
                 config: codexConfig,
@@ -209,6 +213,15 @@ final class LLMService: @unchecked Sendable {
 
     func nextComputerUseAgentDecision(_ request: ComputerUseAgentProviderRequest) async throws -> ComputerUseAgentDecision {
         switch settings.computerUseProvider {
+        case .anthropic:
+            return try await AnthropicComputerUseJSONClient(
+                modelName: settings.anthropicComputerUseModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultAnthropicComputerUseModelName,
+                apiKey: settings.anthropicAPIKey
+            )
+            .nextComputerUseAgentDecision(request)
         case .azureOpenAI:
             return try await AzureOpenAIRewriteClient(
                 config: codexConfig,
@@ -234,6 +247,15 @@ final class LLMService: @unchecked Sendable {
 
     func finalizeComputerUseResult(_ request: ComputerUseResultFinalizationRequest) async throws -> ResultDisplaySpec? {
         switch settings.computerUseProvider {
+        case .anthropic:
+            return try await AnthropicComputerUseJSONClient(
+                modelName: settings.anthropicComputerUseModelName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .nilIfEmpty
+                    ?? LLMSettings.defaultAnthropicComputerUseModelName,
+                apiKey: settings.anthropicAPIKey
+            )
+            .finalizeComputerUseResult(request)
         case .azureOpenAI:
             return try await AzureOpenAIRewriteClient(
                 config: codexConfig,

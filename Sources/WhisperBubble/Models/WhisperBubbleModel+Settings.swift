@@ -382,8 +382,26 @@ extension WhisperBubbleModel {
         llmTestHealth = .warning("Not tested")
     }
 
-    func setComputerUseProvider(_ newValue: LLMProviderKind) {
+    func setComputerUseProvider(_ newValue: ComputerUseProviderKind) {
         llmSettings.computerUseProvider = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setAnthropicComputerUseModelName(_ newValue: String) {
+        llmSettings.anthropicComputerUseModelName = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setAnthropicAPIKey(_ newValue: String) {
+        llmSettings.anthropicAPIKey = newValue
+        LLMSettingsStore.save(llmSettings)
+        computerUseLLMHealth = .warning("Not tested")
+    }
+
+    func setComputerUseNativeTools(_ newValue: Bool) {
+        llmSettings.computerUseNativeTools = newValue
         LLMSettingsStore.save(llmSettings)
         computerUseLLMHealth = .warning("Not tested")
     }

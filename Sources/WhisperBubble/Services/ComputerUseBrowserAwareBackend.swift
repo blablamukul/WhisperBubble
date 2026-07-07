@@ -63,7 +63,11 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
             idRegistry: idRegistry,
             previousActionResult: previousActionResult
            ) {
-            return browserOnlyObservation(from: webObservation, capturedAt: accessibilityObservation.capturedAt)
+            return browserOnlyObservation(
+                from: webObservation,
+                capturedAt: accessibilityObservation.capturedAt,
+                screenshot: accessibilityObservation.screenshot
+            )
         }
 
         if isChrome(accessibilityObservation.bundleIdentifier),
@@ -82,6 +86,16 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         }
 
         return accessibilityObservation.with(webSemantics: webObservation)
+    }
+
+    func waitForComputerUseUIToSettle(maxWait: TimeInterval) async {
+        if let sessionManager = browserBackend as? BrowserAutomationSessionManaging,
+           sessionManager.browserAutomationSessionTab != nil,
+           let bridge = browserBackend as? ComputerUseBrowserBridge {
+            await bridge.waitForBrowserPageToSettle(maxWait: maxWait)
+            return
+        }
+        await accessibilityBackend.waitForComputerUseUIToSettle(maxWait: maxWait)
     }
 
     func executeComputerUseActions(
@@ -111,9 +125,20 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         }
 
         let webTargetIDs = Set(webObservation.nodes.map(\.id))
+        // Hardened autocomplete/identity pickers (FluentUI-style) show
+        // suggestions on synthetic input but ignore synthetic commit events.
+        // While a suggestion listbox is open, key presses go through real CG
+        // key events so the commit is trusted input.
+        let suggestionListboxOpen = webObservation.nodes.contains {
+            $0.role.lowercased() == "listbox"
+        }
         var results: [ComputerUseActionExecutionResult] = []
 
-        for group in grouped(actions, webTargetIDs: webTargetIDs) {
+        for group in grouped(
+            actions,
+            webTargetIDs: webTargetIDs,
+            routeKeyPressesNatively: suggestionListboxOpen
+        ) {
             if group.usesBrowser {
                 results.append(contentsOf: await executeBrowserActionGroup(
                     group.actions,
@@ -121,12 +146,26 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
                     webObservation: webObservation
                 ))
             } else {
-                if isChrome(observation.bundleIdentifier), observation.webSemantics != nil {
-                    results.append(contentsOf: group.actions.map {
+                if isChrome(observation.bundleIdentifier), observation.webSemantics != nil,
+                   !group.actions.allSatisfy(Self.isScreenGrounded) {
+                    // Stale AX-tree ids stay blocked in Chrome adapter
+                    // workflows, but screenshot-grounded coordinate actions
+                    // (native computer-use tool models act this way) execute
+                    // through real mouse/keyboard events: the screenshot is a
+                    // full-screen capture, so its coordinates are valid.
+                    //
+                    // An element id unknown to the whole observation is a
+                    // stale DOM id from an earlier turn (the page re-rendered
+                    // and the registry issued fresh ids); report it in the
+                    // stale-target vocabulary so the loop re-observes instead
+                    // of failing the run.
+                    results.append(contentsOf: group.actions.map { action in
                         ComputerUseActionExecutionResult(
-                            action: $0,
+                            action: action,
                             succeeded: false,
-                            message: "AX action blocked for Chrome adapter workflow."
+                            message: Self.isStaleElementTarget(action, observation: observation)
+                                ? "Chrome DOM target not found for element \(action.elementID); AX fallback blocked for Chrome adapter workflow."
+                                : "AX action blocked for Chrome adapter workflow."
                         )
                     })
                     break
@@ -175,14 +214,16 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
 
     private func grouped(
         _ actions: [ComputerUseAgentAction],
-        webTargetIDs: Set<Int>
+        webTargetIDs: Set<Int>,
+        routeKeyPressesNatively: Bool = false
     ) -> [(usesBrowser: Bool, actions: [ComputerUseAgentAction])] {
         var groups: [(Bool, [ComputerUseAgentAction])] = []
         for action in actions {
-            let usesBrowser = ComputerUseBrowserActionRouter.usesBrowser(
-                action,
-                webTargetIDs: webTargetIDs
-            )
+            let usesBrowser = !(routeKeyPressesNatively && action.normalizedAction == "press_key")
+                && ComputerUseBrowserActionRouter.usesBrowser(
+                    action,
+                    webTargetIDs: webTargetIDs
+                )
             if let last = groups.last,
                last.0 == usesBrowser {
                 groups[groups.count - 1].1.append(action)
@@ -257,6 +298,48 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
         return results
     }
 
+    /// True when the action targets an element id that no part of the current
+    /// observation knows about — a stale id from a previous turn.
+    private static func isStaleElementTarget(
+        _ action: ComputerUseAgentAction,
+        observation: ComputerUseObservation
+    ) -> Bool {
+        guard action.elementID > 0 else { return false }
+        if observation.controls.contains(where: { $0.id == action.elementID }) {
+            return false
+        }
+        if observation.nodes.contains(where: { $0.id == action.elementID }) {
+            return false
+        }
+        if observation.webSemantics?.nodes.contains(where: { $0.id == action.elementID }) == true {
+            return false
+        }
+        return true
+    }
+
+    /// Actions grounded in the screenshot rather than the AX tree: coordinate
+    /// clicks/drags, and typing into the currently focused field. These stay
+    /// executable in Chrome adapter workflows because they cannot reference a
+    /// stale Chrome AX id.
+    private static func isScreenGrounded(_ action: ComputerUseAgentAction) -> Bool {
+        // Real key events go to the OS-focused element regardless of the
+        // action's element id, so key presses are always screen-groundable.
+        if action.normalizedAction == "press_key" {
+            return true
+        }
+        guard action.elementID == 0 else { return false }
+        switch action.normalizedAction {
+        case "click", "double_click":
+            return action.hasCoordinates
+        case "drag":
+            return action.path.count >= 2 || action.hasCoordinates
+        case "type", "set_value":
+            return !action.primaryText.isEmpty
+        default:
+            return false
+        }
+    }
+
     private static func canRunWithoutDOMTarget(_ action: ComputerUseAgentAction) -> Bool {
         switch action.normalizedAction {
         case "navigate", "press_key", "scroll", "wait", "observe", "screenshot":
@@ -309,8 +392,11 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
 
     private func browserOnlyObservation(
         from webObservation: ComputerUseWebSemanticObservation,
-        capturedAt: Date
+        capturedAt: Date,
+        screenshot: ComputerUseScreenshot?
     ) -> ComputerUseObservation {
+        // The AX screenshot rides along even though controls come from the
+        // DOM: native computer-use tool adapters require an image every turn.
         ComputerUseObservation(
             turnIndex: 0,
             capturedAt: capturedAt,
@@ -322,7 +408,7 @@ final class ComputerUseBrowserAwareBackend: ComputerUseObserving, ComputerUseAct
             nodes: [],
             visibleText: webObservation.visibleText,
             webSemantics: webObservation,
-            screenshot: nil,
+            screenshot: screenshot,
             diff: .empty
         )
     }

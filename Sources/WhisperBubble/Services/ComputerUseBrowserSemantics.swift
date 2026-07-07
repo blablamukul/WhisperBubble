@@ -482,6 +482,7 @@ enum ComputerUseBrowserNativeMessageKind: String, Equatable {
     case tabs
     case createTab = "create_tab"
     case claimTab = "claim_tab"
+    case releaseTab = "release_tab"
     case createOwnedGroup = "create_owned_group"
     case activateTab = "activate_tab"
     case beginVisualSession = "begin_visual_session"

@@ -187,7 +187,7 @@ final class ComputerUseCoordinator {
         }
         await computerUseBackend.beginComputerUseSession(appContext: delegate.computerUseAppContext)
         let loop = ComputerUseAgentLoop(
-            provider: GenericJSONComputerUseAgentProvider(
+            provider: ComputerUseProviderSelector.makeProvider(
                 settings: delegate.llmSettings,
                 codexConfig: delegate.currentCodexConfig()
             ),

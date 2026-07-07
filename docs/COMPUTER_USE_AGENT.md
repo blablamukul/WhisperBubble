@@ -191,13 +191,75 @@ architecture, safety model, and implementation phases.
 ## Providers
 
 The active provider is selected from the menu's computer-use model settings.
-The generic JSON provider is the current implementation:
+`ComputerUseProviderSelector` picks the implementation per run based on the
+provider and model name; the loop keeps ownership of observation, risk,
+approval, execution, and traces in every case.
+
+Native computer-use tool adapters (`ComputerUseNativeToolProviders.swift`) are
+used when the selected model has a trained computer-use interface, because
+trained grounding beats prompted grounding:
+
+- **Gemini** models with built-in computer use (`gemini-3.5-*` and newer, plus
+  the 2.5 computer-use preview) use the `v1beta/interactions` API with the
+  `computer_use` tool. Coordinates arrive on a normalized 0–999 grid and are
+  denormalized to screenshot pixel space in the adapter; server state chains
+  through `previous_interaction_id` (stored in the loop's provider response
+  id, re-anchored every six turns like the OpenAI chain). Model
+  `safety_decision: require_confirmation` responses are surfaced through the
+  app's own approval flow, and the acknowledgement is echoed in the next
+  `function_result`.
+- **OpenAI/Azure** deployments whose model name contains `computer-use` use
+  the Responses `computer_use_preview` tool: each turn answers the previous
+  `computer_call` with a `computer_call_output` screenshot, and
+  `pending_safety_checks` are folded into the app's approval flow.
+- **Claude (Anthropic)** is a computer-use-only provider
+  (`ComputerUseProviderKind.anthropic`) using the Messages API `computer`
+  tool. Anthropic has no server-side chaining, so the adapter keeps the
+  message transcript for the run and trims old screenshots to bound payloads.
+
+Native adapters send a compact context text every turn (goal, goal_state,
+previous turns, badge legend) alongside the screenshot, so the app's semantic
+observation advantage is preserved. Terminal turns arrive as plain text and
+map to done/ask_user; if the model emits the generic JSON contract instead,
+it is honored.
+
+The generic JSON provider remains the fallback for all other models and can
+be forced with the "Native Computer-Use Tools" toggle (except Claude, which is
+native-only):
 
 - OpenAI/Azure uses the Responses-style JSON request with `reasoning.effort`.
 - Gemini uses `generationConfig.thinkingConfig.thinkingLevel`.
 
-The loop is designed so an OpenAI-native `computer` tool adapter can be added
-without moving observation, approval, traces, or local execution out of the app.
+## Set-of-Marks Screenshots
+
+Observation screenshots are annotated with small red numbered badges drawn
+inside the top-left corner of each executable control's frame
+(`ComputerUseScreenshotAnnotator`). Badge numbers equal `element_id`, turning
+click grounding into number reading: generic-JSON providers are told to prefer
+`element_id` actions for badged controls, and native tool models that click a
+badge land inside the control because the badge is drawn within its frame.
+Marks are filtered (off-display, zero-size, near-full-screen containers) and
+capped at 60 per screenshot.
+
+## Local Verification and Settle Detection
+
+Deterministic post-condition checks run inside the executor so routine
+failures are repaired locally instead of spending a provider turn:
+
+- `set_value`/`type` AX writes are read back; a value that did not stick falls
+  through to user-style focus → select-all → paste-replace before the action
+  is reported as failed.
+- Web-area targets keep the existing real-click and paste-replace paths.
+- Element clicks are not double-fired on ambiguous signals: a repeated click
+  after "success without change" stays a provider decision, since blind
+  re-clicks can toggle state twice.
+
+Re-observation boundaries (multi-action mutation stops and Chrome stale-target
+recoveries) wait on settle detection instead of fixed sleeps
+(`waitForComputerUseUIToSettle`): the Accessibility path polls a cheap AX
+fingerprint (frontmost app, window title, focused element role/value/frame)
+until two consecutive samples match, and the Chrome path polls the automation
+tab until URL/title stop changing, both bounded by a timeout.
 
 ## Safety
 

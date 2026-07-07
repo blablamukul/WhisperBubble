@@ -312,6 +312,9 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         let descriptors = executableControls.map(\.descriptor)
         let focusedElementID = nodes.first(where: \.isFocused)?.id
         let visibleText = compactVisibleText(nodes: nodes, textCandidates: textCandidates)
+        let markCandidates = executableControls.map {
+            ComputerUseScreenshotAnnotator.Candidate(id: $0.id, eventFrame: $0.eventFrame)
+        }
 
         accessibilityLogger.notice(
             "Computer-use observation controls=\(executableControls.count, privacy: .public) nodes=\(nodes.count, privacy: .public) labels=\(textCandidates.count, privacy: .public) visited=\(visited, privacy: .public) maxDepth=\(maxDepthSeen, privacy: .public) hitLimit=\(hitLimit, privacy: .public)"
@@ -327,9 +330,45 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             controls: descriptors,
             nodes: nodes,
             visibleText: visibleText,
-            screenshot: captureComputerUseScreenshot(),
+            screenshot: captureComputerUseScreenshot(marking: markCandidates),
             diff: .empty
         )
+    }
+
+    /// Event-driven-ish settle detection: polls a cheap AX fingerprint until
+    /// two consecutive samples match, replacing fixed sleeps at re-observation
+    /// boundaries. Animations, layout, and focus churn keep the fingerprint
+    /// changing; a stable sample means the UI is worth observing.
+    func waitForComputerUseUIToSettle(maxWait: TimeInterval) async {
+        // Give the previous action's effect a beat to start.
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        let deadline = Date().addingTimeInterval(max(0.1, maxWait))
+        var previous = computerUseSettleFingerprint()
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            let current = computerUseSettleFingerprint()
+            if current == previous {
+                return
+            }
+            previous = current
+        }
+    }
+
+    private func computerUseSettleFingerprint() -> String {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return "no-app" }
+        var parts = ["\(app.processIdentifier)"]
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        if let window = focusedWindow(in: appElement) {
+            parts.append(stringAttribute(kAXTitleAttribute, of: window) ?? "")
+        }
+        if let element = focusedElement() {
+            parts.append(stringAttribute(kAXRoleAttribute, of: element) ?? "")
+            parts.append(stringAttribute(kAXValueAttribute, of: element) ?? "")
+            if let frame = eventFrame(of: element) {
+                parts.append("\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))")
+            }
+        }
+        return parts.joined(separator: "|")
     }
 
     func executeComputerUseActions(
@@ -348,7 +387,7 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
                 ComputerUseActionExecutionResult(
                     action: action,
                     succeeded: didPerform,
-                    message: didPerform ? "OK" : "Action failed"
+                    message: didPerform ? "OK" : "Action failed: \(action.previewLine)"
                 )
             )
             guard didPerform else { break }
@@ -779,7 +818,13 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             else {
                 return false
             }
-            if !target.isInWebArea, target.isSettable, setTextValue(action.primaryText, on: target.element) {
+            // An AX value write can report success while the app ignores it;
+            // read the value back and fall through to user-style typing when
+            // it did not stick, instead of spending a provider turn on it.
+            if !target.isInWebArea,
+               target.isSettable,
+               setTextValue(action.primaryText, on: target.element),
+               valueAppliedOrUnreadable(action.primaryText, on: target.element) {
                 return true
             }
             return await type(action.primaryText, into: target)
@@ -822,7 +867,10 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         // Web-rendered fields frequently accept the AX value write while the
         // app's own state ignores or duplicates it (React-style inputs), so
         // drive them like a user: focus, select-all, then paste-replace.
-        if !target.isInWebArea, target.isSettable, setTextValue(value, on: target.element) {
+        if !target.isInWebArea,
+           target.isSettable,
+           setTextValue(value, on: target.element),
+           valueAppliedOrUnreadable(value, on: target.element) {
             return true
         }
 
@@ -840,12 +888,30 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         } else {
             insert(value)
             try? await Task.sleep(nanoseconds: 180_000_000)
+            // Local repair: when the readable value shows the insert missed,
+            // retry once with select-all + paste-replace before reporting a
+            // failure back to the provider.
+            if canReadValue(from: target.element),
+               !elementValueMatches(target.element, expected: value) {
+                postCommandA()
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                _ = await pasteUsingPasteboard(value, submit: false, advanceField: false)
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
         }
 
         guard canReadValue(from: target.element) else {
             return true
         }
         return elementValueMatches(target.element, expected: value)
+    }
+
+    /// True when the element either reflects the expected value or cannot be
+    /// read back at all (unreadable values are treated as applied, matching
+    /// the existing insert-verification behavior).
+    private func valueAppliedOrUnreadable(_ expected: String, on element: AXUIElement) -> Bool {
+        guard canReadValue(from: element) else { return true }
+        return elementValueMatches(element, expected: expected)
     }
 
     private func select(_ value: String, in target: AccessibleComputerUseCandidate) async -> Bool {
@@ -979,10 +1045,75 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
             Self.postKey(keyCode: 123, flags: [])
         case "right":
             Self.postKey(keyCode: 124, flags: [])
+        case "home":
+            Self.postKey(keyCode: 115, flags: [])
+        case "end":
+            Self.postKey(keyCode: 119, flags: [])
+        case "pageup", "page_up":
+            Self.postKey(keyCode: 116, flags: [])
+        case "pagedown", "page_down":
+            Self.postKey(keyCode: 121, flags: [])
         default:
-            return false
+            return postKeyCombo(key)
         }
         return true
+    }
+
+    /// Native computer-use tool adapters emit key combos ("cmd+c",
+    /// "ctrl+shift+t") and single characters that the named-key table does not
+    /// cover; dispatch them as one modified key event.
+    private func postKeyCombo(_ combo: String) -> Bool {
+        let parts = combo
+            .split(separator: "+")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        guard !parts.isEmpty else { return false }
+
+        var flags: CGEventFlags = []
+        var baseKey: String?
+        for part in parts {
+            switch part {
+            case "cmd", "command", "meta", "super":
+                flags.insert(.maskCommand)
+            case "ctrl", "control":
+                flags.insert(.maskControl)
+            case "alt", "option", "opt":
+                flags.insert(.maskAlternate)
+            case "shift":
+                flags.insert(.maskShift)
+            default:
+                baseKey = part
+            }
+        }
+
+        guard let baseKey, let keyCode = Self.comboKeyCode(for: baseKey) else {
+            return false
+        }
+        Self.postKey(keyCode: keyCode, flags: flags)
+        return true
+    }
+
+    private static func comboKeyCode(for key: String) -> CGKeyCode? {
+        let named: [String: CGKeyCode] = [
+            "return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53,
+            "esc": 53, "delete": 51, "backspace": 51, "up": 126, "down": 125,
+            "left": 123, "right": 124, "home": 115, "end": 119,
+            "pageup": 116, "page_up": 116, "pagedown": 121, "page_down": 121
+        ]
+        if let code = named[key] {
+            return code
+        }
+
+        // ANSI layout keycodes for single characters.
+        let characters: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
+            "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
+            "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22,
+            "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
+            "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37,
+            "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
+            "n": 45, "m": 46, ".": 47, "`": 50
+        ]
+        return characters[key]
     }
 
     private func postScroll(direction: String) -> Bool {
@@ -2356,7 +2487,9 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         return values
     }
 
-    private func captureComputerUseScreenshot() -> ComputerUseScreenshot? {
+    private func captureComputerUseScreenshot(
+        marking markCandidates: [ComputerUseScreenshotAnnotator.Candidate] = []
+    ) -> ComputerUseScreenshot? {
         let displayID = CGMainDisplayID()
         guard let capturedImage = CGDisplayCreateImage(displayID) else {
             return nil
@@ -2379,11 +2512,26 @@ final class AccessibilityBridge: ComputerUseObserving, ComputerUseActionExecutin
         }
         let coordinateScale = Double(targetWidth / max(displayBounds.width, 1))
 
-        let image = Self.downscaledImage(
+        var image = Self.downscaledImage(
             capturedImage,
             width: Int(targetWidth.rounded()),
             height: Int(targetHeight.rounded())
         ) ?? capturedImage
+
+        // Set-of-marks: numbered badges at interactive controls let providers
+        // ground clicks by element id instead of raw pixel guessing.
+        if !markCandidates.isEmpty {
+            let marks = ComputerUseScreenshotAnnotator.marks(
+                for: markCandidates,
+                displayBounds: displayBounds,
+                coordinateScale: coordinateScale,
+                imageWidth: image.width,
+                imageHeight: image.height
+            )
+            if let annotated = ComputerUseScreenshotAnnotator.annotate(image, marks: marks) {
+                image = annotated
+            }
+        }
 
         let representation = NSBitmapImageRep(cgImage: image)
         let data = representation.representation(

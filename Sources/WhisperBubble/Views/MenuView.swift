@@ -312,7 +312,7 @@ struct MenuView: View {
                     get: { model.llmSettings.computerUseProvider },
                     set: { model.setComputerUseProvider($0) }
                 )) {
-                    ForEach(LLMProviderKind.allCases) { provider in
+                    ForEach(ComputerUseProviderKind.allCases) { provider in
                         Text(provider.label).tag(provider)
                     }
                 }
@@ -332,6 +332,13 @@ struct MenuView: View {
                 value: Binding(
                     get: { model.llmSettings.geminiComputerUseModelName },
                     set: { model.setGeminiComputerUseModelName($0) }
+                )
+            )
+            modelField(
+                "CU Claude",
+                value: Binding(
+                    get: { model.llmSettings.anthropicComputerUseModelName },
+                    set: { model.setAnthropicComputerUseModelName($0) }
                 )
             )
             computerUseThinkingControl
@@ -402,6 +409,8 @@ struct MenuView: View {
                 .labelsHidden()
                 .controlSize(.small)
             }
+        case .anthropic:
+            EmptyView()
         }
     }
 

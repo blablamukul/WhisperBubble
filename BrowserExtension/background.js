@@ -104,6 +104,12 @@ async function handleNativeMessage(message) {
           type: "tabs",
           tabs: [await claimTab(message.tab_id)]
         });
+      case "release_tab":
+        return postToNative({
+          id: message.id,
+          type: "tabs",
+          tabs: [await releaseTab(message.tab_id)]
+        });
       case "create_owned_group":
         return postToNative({
           id: message.id,
@@ -184,6 +190,24 @@ async function claimTab(tabId) {
   ownedTabs.set(tab.id, ownershipTokenFor(tab));
   await ensureOwnedGroup([tab.id]);
   return describeTab(tab);
+}
+
+async function releaseTab(tabId) {
+  if (!Number.isInteger(tabId)) {
+    throw new Error("No tab id was provided.");
+  }
+  ownedTabs.delete(tabId);
+  const tab = await chrome.tabs.get(tabId);
+  const noGroup = chrome.tabGroups ? chrome.tabGroups.TAB_GROUP_ID_NONE : -1;
+  if (tab.groupId !== undefined && tab.groupId !== noGroup) {
+    try {
+      await chrome.tabs.ungroup(tabId);
+    } catch (_error) {
+      // The user may have moved or closed the group already; dropping
+      // ownership matters more than the visual ungroup.
+    }
+  }
+  return describeTab(await chrome.tabs.get(tabId));
 }
 
 async function createOwnedGroup(tabIds) {
