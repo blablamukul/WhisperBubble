@@ -1,12 +1,6 @@
 # Development
 
-WhisperBubble lives at:
-
-```text
-/Users/mukul/PythonProjects/WhisperBubble
-```
-
-It is a SwiftPM macOS app that is staged as a real `.app` bundle before launch.
+WhisperBubble is a SwiftPM macOS app that is staged as a real `.app` bundle before launch.
 Do not run the raw SwiftPM executable for UI testing, because permissions,
 bundle identity, and menu bar behavior are tied to the app bundle.
 

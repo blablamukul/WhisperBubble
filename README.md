@@ -1,25 +1,30 @@
 # WhisperBubble
 
-WhisperBubble is a menu bar push-to-talk transcription app for macOS. Hold your
-configured shortcut, speak, release, and the app streams 24 kHz PCM audio to the
-local Codex OpenAI proxy using `gpt-realtime-whisper`. The final transcript is
-inserted into the focused text field via Accessibility when possible, with
-pasteboard fallback when needed. If realtime is unavailable, WhisperBubble can
-fall back to on-device speech recognition and keep the same insert/rewrite flow.
+Native macOS menu-bar push-to-talk voice dictation and approval-gated computer-use assistant written in Swift.
 
-WhisperBubble is dictation-first, but the bubble also supports streaming Ask
-Mode, dictation history, per-app/personal vocabulary settings, form fill,
-last-insert revision, approval-gated computer use, and saved computer-use
-routines.
+Hold a configured shortcut, speak, and release: WhisperBubble streams **24 kHz PCM audio** over WebSockets to a realtime speech model (`gpt-realtime-whisper`) and inserts the transcript directly into the focused input field via the macOS **Accessibility API**, with pasteboard fallback and automatic fallback to on-device speech recognition when realtime is unavailable.
 
-The app reads `~/.codex/config.toml` at launch, refreshes it during health
-checks, and refreshes it again before each dictation. It uses
-`experimental_realtime_ws_base_url` or the configured provider `base_url` as the
-proxy base. With your current setup that resolves to:
+Beyond dictation, the floating bubble supports **streaming Ask Mode**, dictation history, per-app/personal vocabularies, structured form filling, last-insert voice revision, **approval-gated Accessibility computer use**, and replayable routines.
 
-```text
-http://127.0.0.1:37373/openai/v1
+## Architecture
+
+```mermaid
+flowchart LR
+    HK[Global Hotkey / Event Tap] --> Audio[AVAudioEngine 24 kHz PCM]
+    Audio --> WS[Realtime WebSocket Client]
+    Audio -. fallback .-> OnDev[macOS On-Device Speech]
+    WS --> Router[Command & Intent Parser]
+    OnDev --> Router
+    Router --> Insert[Accessibility API / Pasteboard Insert]
+    Router --> LLM[Rewrite / Form Fill / Ask Mode]
+    Router --> CU[Approval-Gated Computer Use]
+    LLM --> UI[Floating SwiftUI Menu-Bar Bubble]
+    CU --> UI
 ```
+
+## Configuration
+
+The app reads `~/.codex/config.toml` at launch, refreshes it during health checks, and refreshes it before each dictation. It resolves `experimental_realtime_ws_base_url` or the configured provider `base_url` (for example, `http://127.0.0.1:37373/openai/v1` for a local proxy), and supports direct Gemini or Azure LLM configuration via native Settings (API keys stored in the macOS Keychain).
 
 ## Install
 
@@ -134,9 +139,16 @@ Keychain; environment variables are used only as a fallback.
 
 ## Docs
 
-- [Development](docs/DEVELOPMENT.md)
+- [Project Brief & Engineering Overview](docs/PROJECT_BRIEF.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Computer Use Agent](docs/COMPUTER_USE_AGENT.md)
+- [Chrome DOM Adapter](docs/CHROME_DOM_ADAPTER.md)
 - [Dictation Workflows](docs/DICTATION_WORKFLOWS.md)
+- [Development](docs/DEVELOPMENT.md)
 - [Testing Matrix](docs/TESTING.md)
 - [Distribution](docs/DISTRIBUTION.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+## Codebase & License
+
+Written in native Swift (`68` source files, `40` SwiftPM unit/integration test files). Licensed under the [MIT License](LICENSE).
